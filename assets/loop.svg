@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="410" viewBox="0 0 1280 410" role="img" aria-labelledby="title desc">
+  <title id="title">Neu's three shared Transformer blocks and seven-state feedback</title>
+  <desc id="desc">The table encoder supplies rows to the shared stack. Each of three blocks produces an attention state and an FFN state. EvokeAttention mixes those six states with the initial row state. Its output is added to the last state for another pass, or the last pass goes directly to the task head.</desc>
+  <defs>
+    <linearGradient id="bar">
+      <stop stop-color="#113936"/>
+      <stop offset="1" stop-color="#182943"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#92a7c7"/>
+    </marker>
+    <marker id="return" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#c7ff6c"/>
+    </marker>
+    <g id="block">
+      <rect width="178" height="92" rx="13" fill="#101e30" stroke="#495d79" stroke-width="2"/>
+      <path d="M89 15V77" stroke="#394966" stroke-width="2"/>
+      <g font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="bold">
+        <text x="45" y="54" fill="#75eddb">Attn</text>
+        <text x="133" y="54" fill="#b3b5ff">FFN</text>
+      </g>
+      <g stroke-width="2" fill="none">
+        <path d="M45 92v34m0 42v35" stroke="#75eddb"/>
+        <path d="M133 92v34m0 42v35" stroke="#b3b5ff"/>
+      </g>
+      <path d="M45 97a5 5 0 1 0 0-10 5 5 0 1 0 0 10 M39 195h12l-6 10z" fill="#75eddb"/>
+      <path d="M133 97a5 5 0 1 0 0-10 5 5 0 1 0 0 10 M127 195h12l-6 10z" fill="#b3b5ff"/>
+    </g>
+  </defs>
+  <rect width="1280" height="410" rx="22" fill="#09111f"/>
+  <g text-anchor="middle" font-family="Arial, Helvetica, sans-serif" fill="#edf6ff">
+    <g font-family="Consolas, 'Courier New', monospace" font-size="20" font-weight="bold" letter-spacing="2">
+      <text x="135" y="53" fill="#a8bed5">INPUT</text>
+      <text x="440" y="53" fill="#ccdbed">BLOCK 1</text>
+      <text x="655" y="53" fill="#ccdbed">BLOCK 2</text>
+      <text x="870" y="53" fill="#ccdbed">BLOCK 3</text>
+      <text x="1139" y="53" fill="#c7ff6c">FINAL PASS</text>
+    </g>
+    <g fill="#101e30" stroke="#415877" stroke-width="2">
+      <rect x="31" y="78" width="208" height="92" rx="13"/>
+      <rect x="1030" y="78" width="218" height="92" rx="13"/>
+    </g>
+    <g font-weight="bold" font-size="24">
+      <text x="135" y="117">Table encoder</text>
+      <text x="1139" y="117">Task head</text>
+    </g>
+    <g fill="#afc4dd" font-size="19">
+      <text x="135" y="147">4 × column + row</text>
+      <text x="1139" y="147">class or quantiles</text>
+    </g>
+    <g stroke="#92a7c7" fill="none" stroke-width="3" marker-end="url(#arrow)">
+      <path d="M239 124H345"/>
+      <path d="M529 124H560"/>
+      <path d="M744 124H775"/>
+      <path d="M959 124H1024"/>
+    </g>
+    <g xmlns:xlink="http://www.w3.org/1999/xlink">
+      <use xlink:href="#block" x="351" y="78"/>
+      <use xlink:href="#block" x="566" y="78"/>
+      <use xlink:href="#block" x="781" y="78"/>
+    </g>
+    <g font-family="Consolas, 'Courier New', monospace" font-size="24" font-weight="bold">
+      <text x="266" y="234" fill="#e0ebff">E0</text>
+      <g fill="#75eddb">
+        <text x="396" y="234">A1</text>
+        <text x="611" y="234">A2</text>
+        <text x="826" y="234">A3</text>
+      </g>
+      <g fill="#b3b5ff">
+        <text x="484" y="234">H1</text>
+        <text x="699" y="234">H2</text>
+        <text x="914" y="234">H3</text>
+      </g>
+    </g>
+    <circle cx="266" cy="124" r="5" fill="#e0ebff"/>
+    <path d="M266 124v80m0 42v48q0 16 16 16h63" stroke-width="2.5" stroke="#c1d2eb" fill="none" marker-end="url(#arrow)"/>
+    <rect x="351" y="283" width="608" height="54" rx="13" fill="url(#bar)" stroke="#4b9fa0" stroke-width="2"/>
+    <text x="655" y="318" font-size="24" font-weight="bold" fill="#a3f9e9">EvokeAttention</text>
+    <path d="M990 124V293M959 310h14" stroke="#b3b5ff" stroke-width="2.5" fill="none"/>
+    <circle cx="990" cy="124" r="5" fill="#b3b5ff"/>
+    <circle cx="990" cy="310" r="17" stroke="#c7ff6c" stroke-width="2.5" fill="#192732"/>
+    <path d="M981 310h18m-9-9v18" stroke="#c7ff6c" stroke-width="3"/>
+    <path d="M313 326v-32" stroke="#09111f" stroke-width="13"/>
+    <path d="M990 327v31q0 16-16 16H329q-16 0-16-16V131" fill="none" stroke="#c7ff6c" stroke-width="3" marker-end="url(#return)"/>
+    <rect x="533" y="349" width="244" height="46" fill="#09111f"/>
+    <text x="655" y="381" fill="#c7ff6c" font-family="Consolas, 'Courier New', monospace" font-size="20" font-weight="bold" letter-spacing="2">NEXT PASS</text>
+    <text x="1139" y="276" fill="#c7ff6c" font-size="55" font-weight="bold">1–8×</text>
+    <text x="1139" y="310" font-size="20" fill="#afc4dd">shared weights</text>
+  </g>
+</svg>

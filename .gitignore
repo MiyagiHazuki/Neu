@@ -1,0 +1,74 @@
+# Python environments, caches and build products
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+/build/
+/dist/
+
+# Local settings, credentials and editor files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+
+# Original datasets and machine-specific manifests
+/data/*
+!/data/README.md
+!/data/acquire_datasets.py
+!/data/manifest.example.json
+
+# Local models and partially downloaded checkpoints
+/checkpoints/
+/weights/
+.cache/
+*.ckpt
+*.safetensors
+*.pth
+*.pt
+*.onnx
+*.incomplete
+
+# Run archives, diagnostics and generated experiment artifacts
+/outputs/
+/configs/_archive/
+/experiments/*/checks/
+/experiments/*/logs/
+/experiments/*/runs/
+/experiments/*/interpretation/
+/experiments/*/results.md
+*.npz
+*.npy
+*.pkl
+*.joblib
+
+# Research workspace copies, manuscripts and machine-specific tooling
+/colab/
+/opensource/
+/paper/
+.pi/
+.omo/
+AGENTS.md
+
+# Local tests and pytest configuration
+tests/
+pytest.ini
+conftest.py
+
+# Local notes and internal source maps
+docs/
+INTENT.md

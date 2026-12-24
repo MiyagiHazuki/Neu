@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 416" width="1280" height="416" role="img" aria-labelledby="title desc">
+  <title id="title">Neu · Preview · Chi-SquareLab</title>
+  <desc id="desc">Small core. Deep loops. A luminous point inspired by the neutron sits at the center of Neu’s repeating loop.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".2">
+      <stop stop-color="#090e1a"/>
+      <stop offset="1" stop-color="#071321"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#134969" stop-opacity=".53"/>
+      <stop offset="1" stop-color="#0b2840" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ebfff6"/>
+      <stop offset=".28" stop-color="#8ffff0" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#58d6ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core" cx=".35" cy=".25" r=".8">
+      <stop stop-color="#fff"/>
+      <stop offset=".52" stop-color="#edffbb"/>
+      <stop offset="1" stop-color="#adff59"/>
+    </radialGradient>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="530" y1="330" x2="1230" y2="70">
+      <stop stop-color="#dbff69"/>
+      <stop offset=".25" stop-color="#78ffd8"/>
+      <stop offset=".49" stop-color="#46e1fb"/>
+      <stop offset=".74" stop-color="#608dff"/>
+      <stop offset="1" stop-color="#c6a4ff"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.1" fill="#85baff" opacity=".22"/>
+    </pattern>
+    <style>
+      .signal {stroke-dasharray: 25 975; animation: travel 10s linear infinite}
+      @keyframes travel {to {stroke-dashoffset:-1000}}
+      @media (prefers-reduced-motion:reduce) {.signal {animation:none}}
+    </style>
+    <clipPath id="frame"><rect width="1280" height="416" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="416" fill="url(#bg)"/>
+    <ellipse cx="872" cy="215" rx="567" ry="355" fill="url(#halo)"/>
+    <rect width="1280" height="416" fill="url(#grid)"/>
+    <g stroke="#8cbed9" stroke-width="1.5" opacity=".55">
+      <path d="M510 52h16m-8-8v16 M1222 52h16m-8-8v16 M510 364h16m-8-8v16 M1222 364h16m-8-8v16"/>
+    </g>
+    <g transform="translate(895 212) rotate(-7) scale(.90) translate(-883 -208)" fill="none" stroke="url(#spectrum)" stroke-width="1.9">
+      <path d="M532 176 C532 -10 697 14 832 208 S1178 409 1178 240 C1178 56 964 73 832 208 S532 360 532 176Z"/>
+      <path d="M534 179 C534 -7 701 17 836 208 S1180 407 1180 237 C1180 53 968 71 836 208 S534 363 534 179Z"/>
+      <path d="M537 182 C537 -3 706 20 841 208 S1183 405 1183 234 C1183 50 973 68 841 208 S537 366 537 182Z"/>
+      <path d="M539 185 C539 0 710 23 845 208 S1185 404 1185 231 C1185 47 977 66 845 208 S539 369 539 185Z"/>
+      <path d="M542 189 C542 3 715 25 850 208 S1188 402 1188 227 C1188 43 982 64 850 208 S542 373 542 189Z"/>
+      <path d="M544 192 C544 7 719 28 854 208 S1190 400 1190 224 C1190 40 986 62 854 208 S544 376 544 192Z"/>
+      <path d="M547 195 C547 10 724 31 859 208 S1193 398 1193 221 C1193 37 991 59 859 208 S547 379 547 195Z"/>
+      <path d="M549 198 C549 13 728 34 863 208 S1195 396 1195 218 C1195 34 995 57 863 208 S549 382 549 198Z"/>
+      <path d="M551 201 C551 16 732 37 867 208 S1197 394 1197 215 C1197 31 999 55 867 208 S551 385 551 201Z"/>
+      <path d="M554 204 C554 20 737 40 872 208 S1200 393 1200 212 C1200 28 1004 53 872 208 S554 388 554 204Z"/>
+      <path d="M556 207 C556 23 741 43 876 208 S1202 391 1202 209 C1202 25 1008 50 876 208 S556 391 556 207Z"/>
+      <path d="M559 210 C559 26 746 46 881 208 S1205 389 1205 206 C1205 22 1013 48 881 208 S559 394 559 210Z"/>
+      <path d="M561 214 C561 30 750 48 885 208 S1207 387 1207 202 C1207 18 1017 46 885 208 S561 398 561 214Z"/>
+      <path d="M564 217 C564 33 755 51 890 208 S1210 385 1210 199 C1210 15 1022 44 890 208 S564 401 564 217Z"/>
+      <path d="M566 220 C566 36 759 54 894 208 S1212 383 1212 196 C1212 12 1026 41 894 208 S566 404 566 220Z"/>
+      <path d="M569 223 C569 40 764 57 899 208 S1215 382 1215 193 C1215 9 1031 39 899 208 S569 407 569 223Z"/>
+      <path d="M571 226 C571 43 768 60 903 208 S1217 380 1217 190 C1217 6 1035 37 903 208 S571 410 571 226Z"/>
+      <path d="M573 229 C573 46 772 63 907 208 S1219 378 1219 187 C1219 3 1039 35 907 208 S573 413 573 229Z"/>
+      <path d="M576 232 C576 49 777 66 912 208 S1222 376 1222 184 C1222 0 1044 32 912 208 S576 416 576 232Z"/>
+      <path d="M578 235 C578 53 781 69 916 208 S1224 374 1224 181 C1224 -3 1048 30 916 208 S578 419 578 235Z"/>
+      <path d="M581 239 C581 56 786 71 921 208 S1227 372 1227 177 C1227 -7 1053 28 921 208 S581 423 581 239Z"/>
+      <path d="M583 242 C583 59 790 74 925 208 S1229 371 1229 174 C1229 -10 1057 26 925 208 S583 426 583 242Z"/>
+      <path d="M586 245 C586 63 795 77 930 208 S1232 369 1232 171 C1232 -13 1062 23 930 208 S586 429 586 245Z"/>
+      <path d="M588 248 C588 66 799 80 934 208 S1234 367 1234 168 C1234 -16 1066 21 934 208 S588 432 588 248Z"/>
+      <path d="M549 198 C549 13 728 34 863 208 S1195 396 1195 218 C1195 34 995 57 863 208 S549 382 549 198Z" class="signal" pathLength="1000" stroke="#f3ffff" stroke-width="3.6" stroke-linecap="round"/>
+    </g>
+    <g transform="translate(895 212)">
+      <circle r="60" fill="url(#glow)"/>
+      <circle r="23" fill="#091727" stroke="#d8fff0" stroke-width="1.5"/>
+      <circle r="14" fill="url(#core)"/>
+    </g>
+    <g transform="translate(62 56)">
+      <path fill="#c7ff6c" d="M0 20 8 0h7L7 20zm11 0 8-20h7l-8 20zm11 0 8-20h7l-8 20z"/>
+      <text x="53" y="18" fill="#e4eef9" font-family="Consolas, 'Courier New', monospace" font-size="22" letter-spacing="2.6" font-weight="bold">CHI-SQUARELAB</text>
+      <rect x="289" y="-9" width="135" height="38" rx="19" fill="#c7ff6c"/>
+      <text x="357" y="17" text-anchor="middle" fill="#081520" font-family="Consolas, 'Courier New', monospace" font-size="20" font-weight="bold" letter-spacing="1.6">PREVIEW</text>
+    </g>
+    <g transform="translate(62 126)" fill="#f4f9ff">
+      <path d="M0 154V0H37L105 99V0H141V154H105L36 54V154Z"/>
+      <path fill-rule="evenodd" d="M278 106H191C195 133 230 136 243 119H277C269 144 247 157 218 157C181 157 155 133 155 96C155 60 181 35 217 35C257 35 283 65 278 106ZM191 84H243C239 58 197 57 191 84Z"/>
+      <path d="M292 38H327V102C327 120 335 127 349 127C365 127 374 117 374 99V38H409V154H376V140C367 151 356 157 338 157C308 157 292 138 292 106Z"/>
+      <circle cx="442" cy="138" r="17" fill="url(#core)"/>
+    </g>
+    <text x="62" y="354" fill="#e5efff" font-family="Arial, Helvetica, sans-serif" font-size="34" font-weight="bold" letter-spacing="-.7">Small core. Deep loops.</text>
+  </g>
+</svg>

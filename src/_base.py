@@ -1,0 +1,408 @@
+"""Shared scikit-learn context preparation and ensemble inference for Neu."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from numbers import Integral
+from pathlib import Path
+from threading import Lock
+from typing import Literal
+
+import numpy as np
+import torch
+from sklearn.base import BaseEstimator
+from sklearn.preprocessing import OrdinalEncoder
+from sklearn.utils import check_random_state
+from sklearn.utils.validation import check_is_fitted, validate_data
+
+from .config import config
+from .memory import MemoryEstimate, MemoryEstimator
+from .model import KVCache, Neu
+
+Thinking = Literal["instant", "medium", "high", "max"]
+_LOOP_RANGES = {
+    "instant": (1, 1),
+    "medium": (1, 4),
+    "high": (5, 8),
+    "max": (8, 8),
+}
+
+
+def _loop_counts(thinking: Thinking, draws: np.ndarray) -> tuple[int, ...]:
+    """Map fixed uniform draws to integers in the chosen log-uniform interval."""
+    if thinking not in _LOOP_RANGES:
+        raise ValueError(f"thinking must be one of {tuple(_LOOP_RANGES)}")
+    low, high = _LOOP_RANGES[thinking]
+    if low == high:
+        return (low,) * len(draws)
+    # A bin [k, k + 1) gets probability proportional to log((k + 1) / k).
+    log_depth = np.log(low) + draws * np.log((high + 1) / low)
+    return tuple(np.floor(np.exp(log_depth)).clip(low, high).astype(int).tolist())
+
+
+def _checkpoint(model_path: str | Path | None, task: str) -> Path:
+    if model_path is not None:
+        return Path(model_path).expanduser().resolve()
+    folder = Path(__file__).resolve().parents[1] / "weights"
+    prefix = f"neu-{task}-step"
+    paths = {
+        int(path.stem.removeprefix(prefix)): path
+        for path in folder.glob(f"{prefix}*.pt")
+        if path.stem.removeprefix(prefix).isdigit()
+    }
+    if not paths:
+        raise FileNotFoundError(
+            f"Provide model_path pointing to a Neu {task} state_dict"
+        )
+    return paths[max(paths)]
+
+
+def _validation_input(X):
+    # Keep DataFrame column names while preventing nullable numeric dtypes
+    # from coercing adjacent string categories to floats during validation.
+    if hasattr(X, "columns") and any(not isinstance(dt, np.dtype) for dt in X.dtypes):
+        return X.astype(object).where(X.notna(), np.nan)
+    return X
+
+
+def _categorical_mask(X, values, categorical_features):
+    """Resolve original feature positions before dropping constant columns."""
+    n_features = values.shape[1]
+    if categorical_features is None:
+        if hasattr(X, "columns"):
+            return np.array([dtype.kind in "bOUS" for dtype in X.dtypes])
+        if values.dtype.kind == "O":
+            return np.array(
+                [
+                    any(isinstance(v, (str, bytes, bool)) for v in col)
+                    for col in values.T
+                ]
+            )
+        return np.full(n_features, values.dtype.kind in "bUS")
+
+    mask = np.zeros(n_features, dtype=bool)
+    names = list(getattr(X, "columns", ()))
+    for feature in categorical_features:
+        if isinstance(feature, str):
+            if feature not in names:
+                raise ValueError(f"Unknown categorical column: {feature}")
+            feature = names.index(feature)
+        if (
+            not isinstance(feature, Integral)
+            or isinstance(feature, bool)
+            or not 0 <= feature < n_features
+        ):
+            raise ValueError(
+                "categorical_features must contain valid column indices or names"
+            )
+        mask[feature] = True
+    return mask
+
+
+class _NeuEstimator(BaseEstimator, ABC):
+    """Share a frozen model across feature and target views of a fitted context."""
+
+    _task: Literal["classification", "regression"]
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path | None = None,
+        n_estimators: int = 8,
+        thinking: Thinking = "max",
+        categorical_features=None,
+        device: str = "auto",
+        batch_size: int = 512,
+        random_state=0,
+        kv_cache: bool = False,
+    ) -> None:
+        self.model_path = model_path
+        self.n_estimators = n_estimators
+        self.thinking = thinking
+        self.categorical_features = categorical_features
+        self.device = device
+        self.batch_size = batch_size
+        self.random_state = random_state
+        self.kv_cache = kv_cache
+
+    def __getstate__(self):
+        # Cached tensors are derived from the fitted context and tied to one model.
+        state = super().__getstate__().copy()
+        state.pop("kv_caches_", None)
+        state.pop("_cache_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if hasattr(self, "model_"):
+            self._cache_lock = Lock()
+
+    def set_params(self, **params):
+        super().set_params(**params)
+        if self.kv_cache is False:
+            self.clear_cache()
+        return self
+
+    def clear_cache(self):
+        """Drop caches for future calls. In-flight predictions keep their snapshot."""
+        if hasattr(self, "_cache_lock"):
+            with self._cache_lock:
+                self.__dict__.pop("kv_caches_", None)
+        return self
+
+    @property
+    def cache_size_bytes_(self) -> int:
+        """Total tensor storage retained by the fitted ensemble's KV caches."""
+        check_is_fitted(self, "model_")
+        return sum(cache.nbytes for cache in getattr(self, "kv_caches_", ()))
+
+    def estimate_memory(
+        self,
+        query_rows: int | None = None,
+        *,
+        thinking: Thinking | None = None,
+        kv_cache: bool | None = None,
+        sdpa: Literal["math", "fused"] = "math",
+    ) -> MemoryEstimate:
+        """Preview device bytes for one request without building or extending caches.
+
+        query_rows counts distinct queries and defaults to batch_size. Overrides
+        are hypothetical. Disabling caching here assumes all caches are released.
+        Cold estimates assume FP32. Existing caches supply their projection dtypes.
+        Choose "fused" only if SDPA avoids materializing attention matrices.
+        """
+        check_is_fitted(self, "model_")
+        if query_rows is None:
+            query_rows = self.batch_size
+        if (
+            isinstance(query_rows, bool)
+            or not isinstance(query_rows, Integral)
+            or query_rows < 1
+        ):
+            raise ValueError("query_rows must be a positive integer")
+        counts = _loop_counts(
+            self.thinking if thinking is None else thinking, self._draws
+        )
+        use_cache = self.kv_cache if kv_cache is None else kv_cache
+        caches = getattr(self, "kv_caches_", ()) if use_cache else ()
+        masks = None
+        if use_cache and self._task == "classification":
+            categorical = self._categorical.cpu()
+            masks = [categorical[order.cpu()].tolist() for order, _ in self._views]
+        precision = {}
+        if caches:
+            key, value = caches[0].loops[0][0]
+            precision = {"key_dtype": key.dtype, "value_dtype": value.dtype}
+        estimator = MemoryEstimator(self.model_, sdpa=sdpa, **precision)
+        return estimator.estimate(
+            context_rows=len(self._context),
+            n_features=self._context.size(1),
+            query_rows=min(query_rows, self.batch_size),
+            loop_counts=counts,
+            kv_cache=use_cache,
+            categorical_masks=masks,
+            cached_loops=tuple(cache.num_loops for cache in caches) or None,
+            n_classes=getattr(self, "n_classes_", None),
+            constant_target=getattr(self, "_constant_target", False),
+        )
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.input_tags.allow_nan = True
+        return tags
+
+    @property
+    def loop_counts_(self) -> tuple[int, ...]:
+        """Current default loop count for each fitted ensemble member."""
+        check_is_fitted(self, "model_")
+        return _loop_counts(self.thinking, self._draws)
+
+    def _encode(self, values, *, fit):
+        if self.categorical_mask_.any():
+            # Preserve missing values even if the context had no missing category.
+            import pandas as pd
+
+            values = values.astype(object, copy=True)
+            columns = values[:, self.categorical_mask_]
+            missing = pd.isna(columns)
+            columns[missing] = np.nan
+            if fit:
+                self.category_encoder_ = OrdinalEncoder(
+                    handle_unknown="use_encoded_value", unknown_value=-1
+                ).fit(columns)
+            codes = self.category_encoder_.transform(columns)
+            codes[missing] = np.nan
+            values[:, self.categorical_mask_] = codes
+        numeric = np.asarray(values, dtype=np.float64)
+        if np.isinf(numeric).any():
+            raise ValueError("X contains infinity")
+        return numeric
+
+    def _standardize(self, values):
+        scaled = (values[:, self.feature_mask_] - self.mean_) / self.scale_
+        return np.clip(scaled, -100, 100).astype(np.float32)
+
+    @abstractmethod
+    def _encode_target(self, y, cfg: config) -> np.ndarray:
+        """Prepare context labels and fit any task-specific target transformation."""
+
+    @abstractmethod
+    def _target_view(self, rng: np.random.RandomState, first: bool):
+        """Return the target transformation for one ensemble member."""
+
+    @abstractmethod
+    def _predict_batch(
+        self,
+        table: torch.Tensor,
+        counts: tuple[int, ...],
+        caches: tuple[KVCache, ...] | None,
+    ) -> torch.Tensor:
+        """Combine the ensemble predictions for a batch of query rows."""
+
+    def fit(self, X, y):
+        """Load the model and store labeled context without updating its weights."""
+        # A failed refit must not pair a previous model with new preprocessing.
+        self.clear_cache()
+        for attr in ("model_", "category_encoder_"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+        for name in ("n_estimators", "batch_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.thinking not in _LOOP_RANGES:
+            raise ValueError(f"thinking must be one of {tuple(_LOOP_RANGES)}")
+        if not isinstance(self.kv_cache, bool):
+            raise TypeError("kv_cache must be a boolean")
+
+        values, y = validate_data(
+            self,
+            _validation_input(X),
+            y,
+            dtype=None,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=2,
+            y_numeric=self._task == "regression",
+        )
+        cfg = config(task=self._task)
+        labels = self._encode_target(y, cfg)
+
+        self.categorical_mask_ = _categorical_mask(X, values, self.categorical_features)
+        values = self._encode(values, fit=True)
+        # Fit the same context-only location and scale used during pretraining.
+        keep = (values != values[0]).any(axis=0) & ~np.isnan(values).all(axis=0)
+        if not keep.any():
+            raise ValueError(
+                "X contains no informative features after removing constant columns"
+            )
+        self.feature_mask_ = keep
+        self.mean_ = np.nanmean(values[:, keep], axis=0)
+        self.scale_ = np.nanstd(values[:, keep], axis=0) + 1e-6
+
+        device = self.device
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device_ = torch.device(device)
+        self.model_path_ = _checkpoint(self.model_path, self._task)
+        state = torch.load(self.model_path_, map_location="cpu", weights_only=True)
+        with torch.random.fork_rng(devices=[]):
+            model = Neu(cfg)
+        model.load_state_dict(state, strict=True)
+
+        rng = check_random_state(self.random_state)
+        self._draws = rng.random_sample(self.n_estimators)
+        self._views = []
+        n_features = int(keep.sum())
+        for i in range(self.n_estimators):
+            order = np.arange(n_features) if i == 0 else rng.permutation(n_features)
+            order = torch.as_tensor(order, dtype=torch.long, device=self.device_)
+            self._views.append((order, self._target_view(rng, i == 0)))
+
+        self._context = torch.from_numpy(self._standardize(values)).to(self.device_)
+        self._labels = torch.as_tensor(labels, device=self.device_)
+        self._categorical = torch.as_tensor(
+            self.categorical_mask_[keep], device=self.device_
+        )
+        self._cache_lock = Lock()
+        self.model_ = model.eval().requires_grad_(False).to(self.device_)
+        if self.kv_cache:
+            self._prepare_caches(self.loop_counts_)
+        return self
+
+    def _view_inputs(self, table, index):
+        order, transform = self._views[index]
+        if self._task == "classification":
+            labels = transform[self._labels]
+        else:
+            labels = transform * self._labels
+        return (
+            table.index_select(1, order).unsqueeze(0),
+            labels.unsqueeze(0),
+            self._categorical[order].unsqueeze(0),
+        )
+
+    @torch.inference_mode()
+    def _prepare_caches(self, counts) -> tuple[KVCache, ...]:
+        """Build one complete set of views, even on concurrent cold starts."""
+        if getattr(self, "_constant_target", False):
+            return ()
+        with self._cache_lock:
+            if not hasattr(self, "kv_caches_"):
+                self.kv_caches_ = tuple(
+                    self.model_.build_cache(
+                        *self._view_inputs(self._context, i), num_loops=depth
+                    )
+                    for i, depth in enumerate(counts)
+                )
+            return self.kv_caches_
+
+    def _forward_view(self, table, index, depth, caches):
+        """The cached path receives only queries, ordered like the fitted context."""
+        if caches is not None:
+            order, _ = self._views[index]
+            queries = table.index_select(1, order).unsqueeze(0)
+            return self.model_.predict_cached(queries, caches[index], num_loops=depth)[
+                0
+            ]
+        return self.model_(
+            *self._view_inputs(table, index),
+            num_loops=depth,
+        )[0]
+
+    @torch.inference_mode()
+    def _predict(
+        self,
+        X,
+        thinking: Thinking | None,
+        reduce_batch: Callable[[np.ndarray], np.ndarray] | None = None,
+    ) -> np.ndarray:
+        check_is_fitted(self, "model_")
+        counts = _loop_counts(
+            self.thinking if thinking is None else thinking, self._draws
+        )
+        values = validate_data(
+            self,
+            _validation_input(X),
+            reset=False,
+            dtype=None,
+            ensure_all_finite="allow-nan",
+        )
+        # Queries are independent. Evaluate distinct rows in a canonical order
+        # so shuffling X cannot change their position in a floating-point kernel.
+        unique, inverse = np.unique(
+            self._standardize(self._encode(values, fit=False)),
+            axis=0,
+            return_inverse=True,
+        )
+        queries = torch.from_numpy(unique)
+        # Retain one snapshot across all batches, even if clear_cache() runs.
+        caches = self._prepare_caches(counts) if self.kv_cache else None
+        results = []
+        for batch in queries.split(int(self.batch_size)):
+            table = batch.to(self.device_)
+            if caches is None:
+                table = torch.cat((self._context, table), dim=0)
+            output = self._predict_batch(table, counts, caches).cpu().numpy()
+            results.append(output if reduce_batch is None else reduce_batch(output))
+        return np.concatenate(results, axis=0)[inverse.reshape(-1)]
