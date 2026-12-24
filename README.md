@@ -2,6 +2,12 @@
   <img src="assets/neu.svg" width="100%" alt="Neu · Preview · Small core. Deep loops. A tabular foundation model from Chi-SquareLab">
 </p>
 
+<p align="center">
+  <a href="https://huggingface.co/Hazuk1/Neu"><strong>🤗 Hugging Face</strong></a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/Hazuk1/Neu#quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/Hazuk1/Neu/resolve/main/neu-regression-preview.pt">Download regression weights (17.71 MB)</a>
+</p>
+
 # Tabular intelligence at the edge
 
 **Neu** takes its name from the **neutron**. Inspired by the scale of this tiny particle, we at [Chi-SquareLab](https://chi-squarelab.github.io/) designed a compact tabular foundation model for efficient inference on edge devices.
@@ -11,17 +17,47 @@ The classifier has **3.78M parameters** and the quantile regressor has **4.40M**
 We introduce **[EvokeAttention](src/model/attention.py)** for efficient information flow across layers and loops. A single attention head weighs just **seven states per row**, even as the table grows.
 
 > [!NOTE]
-> **Research preview** · We’ll add a usage guide, pretrained checkpoints and other supporting files to this repository in stages. A preprint of our technical report is coming soon.
+> **Research preview** · The [Hugging Face model card](https://huggingface.co/Hazuk1/Neu) shows how to predict means and quantiles with the 500,000-step regression checkpoint. A preprint of our technical report is coming soon.
 
 ## Inside the loop
 
 Neu uses **in-context learning** to predict targets for new rows from labeled examples in the same table. The pretrained weights stay fixed.
 
-<img src="assets/loop.svg" width="100%" alt="The table encoder feeds three shared Transformer blocks. Between passes, EvokeAttention combines the initial row state with six intermediate states. The final pass goes to the task head.">
+<img src="assets/loop.gif" width="100%" alt="One query row makes three passes through the same blocks. EvokeAttention assigns 30.2% and then 48.1% of its weight to the initial state E0. Each time, Neu adds the feedback to H3. The third pass goes directly to the regression head.">
 
-1. **Encode the table.** Column attention finds patterns across examples. Row attention connects features within each example.
-2. **Reuse the same three blocks.** On every pass, each query attends to the labeled rows. The encoder stays outside the loop.
-3. **Carry information forward.** For each row, EvokeAttention uses the latest state to blend the original representation with the six outputs from the attention and feed-forward layers. Neu adds this feedback to the latest state before the next pass.
+1. The encoder runs once. Column attention finds patterns across examples, and row attention connects features within each example. Each row keeps its initial state **E0** across all passes.
+2. Each of the three shared blocks produces two states, **A** after attention to the labeled rows and **H** after the feed-forward layer.
+3. Between passes, **H3** supplies the query for [EvokeAttention](src/model/attention.py#L259). All seven states supply keys and values. Neu adds the weighted sum of the values to H3 and sends the result back to the first block. The [final pass](src/model/icl.py#L113-L130) goes straight to the prediction head.
+
+[Static diagram](assets/loop.svg) · The percentages show one query row’s attention weights. They vary by row and pass.
+
+<details>
+<summary>Reproduce the three-pass example</summary>
+
+Run the [Hugging Face quickstart](https://huggingface.co/Hazuk1/Neu#quickstart) through the line that creates `X, y`, then run the snippet below. With this seed, `"medium"` draws three passes. The animation follows the third query row. The benchmarks below use eight passes.
+
+```python
+import torch
+
+model = NeuRegressor(
+    model_path=weights, n_estimators=1, thinking="medium", random_state=13, device="cpu"
+)
+model.fit(X[:256], y[:256])
+
+def show_weights(module, inputs, output):
+    states = module.norm(torch.stack(inputs[0], dim=-2))
+    row = module.weights(states)[0, 256 + 2]
+    print([f"{w:.1%}" for w in row.tolist()])  # E0, A1, H1, A2, H2, A3, H3
+
+hook = model.model_.icl.evoke.register_forward_hook(show_weights)
+try:
+    medians = model.predict_quantiles(X[256:], quantiles=[0.5])
+finally:
+    hook.remove()
+print(round(medians[2, 0], 2))  # 17.29
+```
+
+</details>
 
 ## Regression only · Unofficial ranking estimates
 
