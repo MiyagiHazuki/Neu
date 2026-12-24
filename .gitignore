@@ -34,6 +34,7 @@ Thumbs.db
 
 # Local models and partially downloaded checkpoints
 /checkpoints/
+/ckpt/
 /weights/
 .cache/
 *.ckpt
