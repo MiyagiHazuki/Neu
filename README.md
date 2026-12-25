@@ -27,7 +27,15 @@ Neu uses **in-context learning** to predict targets for new rows from labeled ex
 
 1. The encoder runs once. Column attention finds patterns across examples, and row attention connects features within each example. Each row keeps its initial state **E0** across all passes.
 2. Each of the three shared blocks produces two states, **A** after attention to the labeled rows and **H** after the feed-forward layer.
-3. Between passes, **H3** supplies the query for [EvokeAttention](src/model/attention.py#L259). All seven states supply keys and values. Neu adds the weighted sum of the values to H3 and sends the result back to the first block. The [final pass](src/model/icl.py#L113-L130) goes straight to the prediction head.
+3. Between passes, [EvokeAttention](src/model/attention.py#L259) uses **H3** to query all seven states of the same row. Neu adds the weighted feedback to **H3** to start the next pass. The [final pass](src/model/icl.py#L113-L130) goes straight to the prediction head.
+
+```math
+\begin{aligned}
+S &= \operatorname{RMSNorm}([E_0; A_1; H_1; A_2; H_2; A_3; H_3]) \in \mathbb{R}^{7 \times d} \\
+q &= S_{7,:} W_Q, \qquad K = S W_K, \qquad V = S W_V \\
+x_{\mathrm{next}} &= H_3 + \underbrace{\operatorname{softmax}\!\left(q K^\top / \sqrt{d}\right) V}_{\mathrm{EvokeAttention}}
+\end{aligned}
+```
 
 [Static diagram](assets/loop.svg) · The percentages show one query row’s attention weights. They vary by row and pass.
 
@@ -61,44 +69,44 @@ print(round(medians[2, 0], 2))  # 17.29
 
 ## Regression only · Unofficial ranking estimates
 
-**Neu Preview** placed **19th of 112** on TabArena v0.1 and **13th of 50** on BeyondArena core2k in our regression-only evaluation.
+**Neu Preview** placed **13th of 50** on BeyondArena core2k and **19th of 112** on TabArena v0.1 in our regression-only evaluation. BeyondArena is the evolution of TabArena-v0.1.
 
 > [!IMPORTANT]
 > These are **unofficial estimates**. We added Neu to a [frozen leaderboard snapshot](https://huggingface.co/spaces/TabArena/leaderboard/tree/7b402dbd9e32a23e3f1cf463e7aef5a350469bf1) and recomputed Elo on regression tasks only. These ranks do not represent an official submission.
 
-| Selected models | TabArena rank | Elo | BeyondArena rank | Elo |
+| Selected models | BeyondArena rank | Elo | TabArena rank | Elo |
 |:---|---:|---:|---:|---:|
-| Causilo 1.5 | 1 | 2543.6 | 1 | 1516.8 |
-| Kumo-Tabular | 2 | 2430.8 | 2 | 1501.2 |
-| TabPFN-3.5 | 8 | 2166.6 | 4 | 1383.7 |
-| Kumo-Tabular-Small | 11 | 2130.5 | 5 | 1380.8 |
-| TabPFN-3.5-Fast | 17 | 1959.6 | 10 | 1295.0 |
-| Lattice-tiny | 18 | 1936.2 | — | — |
-| **Neu Preview · 4.40M** | **19** | **1930.6** | **13** | **1274.7** |
-| EXAONE-Tabular | 20 | 1887.2 | 14 | 1250.9 |
-| TabPFN-3 | 21 | 1805.3 | 16 | 1231.7 |
-| TabICLv2 | 29 | 1693.9 | 27 | 1159.4 |
-| RealMLP (tuned + ensembled) | 32 | 1657.3 | 12 | 1277.1 |
-| CatBoost | 58 | 1397.0 | 32 | 1118.7 |
-| XGBoost | 83 | 1196.0 | 41 | 1000.0 |
-| RandomForest | 99 | 1000.0 | 47 | 828.7 |
+| Causilo 1.5 | 1 | 1516.8 | 1 | 2543.6 |
+| Kumo-Tabular | 2 | 1501.2 | 2 | 2430.8 |
+| TabPFN-3.5 | 4 | 1383.7 | 8 | 2166.6 |
+| Kumo-Tabular-Small | 5 | 1380.8 | 11 | 2130.5 |
+| TabPFN-3.5-Fast | 10 | 1295.0 | 17 | 1959.6 |
+| RealMLP (tuned + ensembled) | 12 | 1277.1 | 32 | 1657.3 |
+| **Neu Preview · 4.40M** | **13** | **1274.7** | **19** | **1930.6** |
+| EXAONE-Tabular | 14 | 1250.9 | 20 | 1887.2 |
+| TabPFN-3 | 16 | 1231.7 | 21 | 1805.3 |
+| TabICLv2 | 27 | 1159.4 | 29 | 1693.9 |
+| CatBoost | 32 | 1118.7 | 58 | 1397.0 |
+| XGBoost | 41 | 1000.0 | 83 | 1196.0 |
+| RandomForest | 47 | 828.7 | 99 | 1000.0 |
+| Lattice-tiny | — | — | 18 | 1936.2 |
 
 Ranks include all entries in each regression leaderboard. Baselines use their default settings unless labeled otherwise. A dash indicates an absent entry. Each benchmark has its own Elo scale.
 
 <details>
 <summary>Evaluation protocol and checkpoint progression</summary>
 
-We compared RMSE on **222 official splits across 13 datasets** in TabArena and **554 across 44 datasets** in BeyondArena. Each dataset had equal weight. We calibrated Elo to 1000 for RandomForest on TabArena and XGBoost on BeyondArena.
+We compared RMSE on **554 official splits across 44 datasets** in BeyondArena and **222 across 13 datasets** in TabArena. Each dataset had equal weight. We calibrated Elo to 1000 for XGBoost on BeyondArena and RandomForest on TabArena.
 
 We evaluated each checkpoint separately against the same opponents within each benchmark. The evaluation used eight ensemble members, eight loops, and up to 200,000 labeled rows per member (seed 0). All test rows were retained.
 
-| Training steps | TabArena rank | Elo | BeyondArena rank | Elo |
+| Training steps | BeyondArena rank | Elo | TabArena rank | Elo |
 |---:|---:|---:|---:|---:|
-| 50,000 | 38 | 1555.7 | 25 | 1164.1 |
-| 125,000 | 30 | 1677.2 | 19 | 1198.0 |
-| 250,000 | 23 | 1779.1 | 14 | 1248.9 |
-| 375,000 | 19 | 1895.4 | 13 | 1261.3 |
-| **500,000** | **19** | **1930.6** | **13** | **1274.7** |
+| 50,000 | 25 | 1164.1 | 38 | 1555.7 |
+| 125,000 | 19 | 1198.0 | 30 | 1677.2 |
+| 250,000 | 14 | 1248.9 | 23 | 1779.1 |
+| 375,000 | 13 | 1261.3 | 19 | 1895.4 |
+| **500,000** | **13** | **1274.7** | **19** | **1930.6** |
 
 The preview checkpoint, `neu-regression-preview.pt`, contains the 500,000-step weights in Neu's native format. The scores above use the original evaluation pipeline.
 
