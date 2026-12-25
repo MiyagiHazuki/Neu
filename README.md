@@ -31,9 +31,9 @@ Neu uses **in-context learning** to predict targets for new rows from labeled ex
 
 ```math
 \begin{aligned}
-S &= \mathrm{RMSNorm}([E_0; A_1; H_1; A_2; H_2; A_3; H_3]) \in \mathbb{R}^{7 \times d} \\
-q &= S_{7,:} W_Q, \qquad K = S W_K, \qquad V = S W_V \\
-x_{\mathrm{next}} &= H_3 + \underbrace{\mathrm{softmax}\!\left(q K^\top / \sqrt{d}\right) V}_{\mathrm{EvokeAttention}}
+S &= \mathrm{RMSNorm}([E_0; A_1; H_1; A_2; H_2; A_3; H_3]) \\
+q &= \mathrm{RMSNorm}(H_3) W_Q, \quad K = S W_K, \quad V = S W_V \\
+x_{\mathrm{next}} &= H_3 + \mathrm{softmax}\left(\frac{q K^\top}{\sqrt{d}}\right) V
 \end{aligned}
 ```
 
