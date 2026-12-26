@@ -1,4 +1,9 @@
 <p align="center">
+  <a href="https://huggingface.co/Hazuk1/Neu#classification"><img src="https://huggingface.co/Hazuk1/Neu/resolve/main/assets/classification.png" alt="Tabular Classification" width="154" height="28"></a>
+  <a href="https://huggingface.co/Hazuk1/Neu#regression"><img src="https://huggingface.co/Hazuk1/Neu/resolve/main/assets/regression.png" alt="Tabular Regression" width="154" height="28"></a>
+</p>
+
+<p align="center">
   <img src="assets/neu.svg" width="100%" alt="Neu · Preview · Small core. Deep loops. A tabular foundation model from Chi-SquareLab">
 </p>
 
