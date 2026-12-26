@@ -65,6 +65,10 @@ Thumbs.db
 .omo/
 AGENTS.md
 
+# Publish only the compiled report. Keep sources, figures and builds local.
+/report/*
+!/report/Neu-Technical-Report.pdf
+
 # Local tests and pytest configuration
 tests/
 pytest.ini
