@@ -118,6 +118,8 @@ print(round(medians[2, 0], 2))  # 17.29
 
 Compared with the previous classifier on the same splits, classification Elo rose by **21.5** on BeyondArena and **8.5** on TabArena. All-task Elo rose by **15.2** and **7.2**, respectively.
 
+**Parameter efficiency.** Among the 18 models in the top 25 on both all-task leaderboards, Neu ranks first by normalized Elo gain per million parameters. Causilo 1.5 leads both boards by Elo. [Table 3 and Figure 6](report/Neu-Technical-Report.pdf#page=6) give the formula, parameter sources and the best-performing models at different size limits.
+
 > [!IMPORTANT]
 > These rankings are **unofficial estimates**. We reproduced the published integer Elo scores in a [frozen leaderboard snapshot](https://huggingface.co/spaces/TabArena/leaderboard/tree/7b402dbd9e32a23e3f1cf463e7aef5a350469bf1) before adding Neu. We then recomputed Elo separately for each leaderboard. The all-task ranking combines both models’ split results in a single fit. Compare Elo scores within the same leaderboard.
 
