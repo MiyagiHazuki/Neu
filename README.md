@@ -25,7 +25,7 @@ The classifier has **3.78M parameters** and the quantile regressor has **4.40M**
 We introduce **[EvokeAttention](src/model/attention.py)** for efficient information flow across layers and loops. A single attention head weighs just **seven states per row**, even as the table grows.
 
 > [!NOTE]
-> **Research preview** · Both checkpoints were trained for **500,000 steps**. The [preliminary technical report (PDF)](report/Neu-Technical-Report.pdf) describes Neu's architecture and the earlier benchmark results. The [Hugging Face model card](https://huggingface.co/Hazuk1/Neu#quickstart) shows how to predict class probabilities, means and quantiles.
+> **Research preview** · Both checkpoints were trained for **500,000 steps**. The [preliminary technical report (PDF)](report/Neu-Technical-Report.pdf) describes Neu's architecture, reports results on 2,816 official splits and estimates how cache size grows with inference depth. The [Hugging Face model card](https://huggingface.co/Hazuk1/Neu#quickstart) shows how to predict class probabilities, means and quantiles.
 
 <details>
 <summary>Run the classifier on CPU</summary>
