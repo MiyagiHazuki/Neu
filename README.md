@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://huggingface.co/Hazuk1/Neu#classification"><img src="https://huggingface.co/Hazuk1/Neu/resolve/main/assets/classification.png" alt="Tabular Classification" width="154" height="28"></a>
-  <a href="https://huggingface.co/Hazuk1/Neu#regression"><img src="https://huggingface.co/Hazuk1/Neu/resolve/main/assets/regression.png" alt="Tabular Regression" width="154" height="28"></a>
+  <a href="https://huggingface.co/Hazuk1/Neu-Classification"><img src="https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/assets/classification.png" alt="Tabular Classification" width="154" height="28"></a>
+  <a href="https://huggingface.co/Hazuk1/Neu-Regression"><img src="https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/assets/regression.png" alt="Tabular Regression" width="154" height="28"></a>
 </p>
 
 <p align="center">
@@ -8,12 +8,12 @@
 </p>
 
 <p align="center">
-  <a href="https://huggingface.co/Hazuk1/Neu"><strong>🤗 Hugging Face</strong></a> &nbsp;·&nbsp;
-  <a href="https://huggingface.co/Hazuk1/Neu#quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/Hazuk1/Neu-Classification#quickstart"><strong>🤗 Classification quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/Hazuk1/Neu-Regression#quickstart"><strong>🤗 Regression quickstart</strong></a> &nbsp;·&nbsp;
   <a href="#benchmark-results">Elo rankings</a>
   <br>
-  <a href="https://huggingface.co/Hazuk1/Neu/resolve/main/neu-classification-preview.pt">Download classification weights (15.23 MB)</a> &nbsp;·&nbsp;
-  <a href="https://huggingface.co/Hazuk1/Neu/resolve/main/neu-regression-preview.pt">Download regression weights (17.71 MB)</a>
+  <a href="https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification-preview.pt">Download classification weights (15.23 MB)</a> &nbsp;·&nbsp;
+  <a href="https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/neu-regression-preview.pt">Download regression weights (17.71 MB)</a>
 </p>
 
 # Tabular intelligence at the edge
@@ -25,12 +25,12 @@ The classifier has **3.78M parameters** and the quantile regressor has **4.40M**
 We introduce **[EvokeAttention](src/model/attention.py)** for efficient information flow across layers and loops. A single attention head weighs just **seven states per row**, even as the table grows.
 
 > [!NOTE]
-> **Research preview** · Both checkpoints were trained for **500,000 steps**. The [preliminary technical report (PDF)](report/Neu-Technical-Report.pdf) describes Neu's architecture, reports results on 2,816 official splits and estimates how cache size grows with inference depth. The [Hugging Face model card](https://huggingface.co/Hazuk1/Neu#quickstart) shows how to predict class probabilities, means and quantiles.
+> **Research preview** · Both checkpoints were trained for **500,000 steps**. The [preliminary technical report (PDF)](https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/report/Neu-Technical-Report.pdf) describes Neu's architecture, reports results on 2,816 official splits and estimates how cache size grows with inference depth. The Hugging Face examples show how to predict [class probabilities](https://huggingface.co/Hazuk1/Neu-Classification#classification) and [means and quantiles](https://huggingface.co/Hazuk1/Neu-Regression#regression).
 
 <details>
 <summary>Run the classifier on CPU</summary>
 
-The classifier supports 2 to 10 classes. After [installing the dependencies](https://huggingface.co/Hazuk1/Neu#quickstart), run this example from the repository root. It checks that the downloaded weights match the classifier evaluated below.
+The classifier supports 2 to 10 classes. After [installing the dependencies](https://huggingface.co/Hazuk1/Neu-Classification#quickstart), run this example from the repository root. It checks that the downloaded weights match the classifier evaluated below.
 
 ```python
 from hashlib import sha256
@@ -40,7 +40,7 @@ from huggingface_hub import hf_hub_download
 from sklearn.datasets import make_classification
 from src import NeuClassifier
 
-weights = Path(hf_hub_download("Hazuk1/Neu", "neu-classification-preview.pt"))
+weights = Path(hf_hub_download("Hazuk1/Neu-Classification", "neu-classification-preview.pt"))
 expected = "4d6e907536f2270dff162399ed4174087f8211ac99f10f78d3a12b6b4d5fbf25"
 if sha256(weights.read_bytes()).hexdigest() != expected:
     raise ValueError("Classifier checksum mismatch. Re-download the weights from Hugging Face.")
@@ -81,7 +81,7 @@ x_{\mathrm{next}} &= H_3 + \mathrm{softmax}\left(\frac{q K^\top}{\sqrt{d}}\right
 <details>
 <summary>Reproduce the three-pass example</summary>
 
-Run the [regression example](https://huggingface.co/Hazuk1/Neu#regression) through the line that creates `X, y`, then run the snippet below. With this seed, `"medium"` draws three passes. The animation follows the third query row. The benchmarks below use eight passes.
+Run the [regression example](https://huggingface.co/Hazuk1/Neu-Regression#regression) through the line that creates `X, y`, then run the snippet below. With this seed, `"medium"` draws three passes. The animation follows the third query row. The benchmarks below use eight passes.
 
 ```python
 import torch
@@ -118,7 +118,7 @@ print(round(medians[2, 0], 2))  # 17.29
 
 Compared with the previous classifier on the same splits, classification Elo rose by **21.5** on BeyondArena and **8.5** on TabArena. All-task Elo rose by **15.2** and **7.2**, respectively.
 
-**Parameter efficiency.** Among the 18 models in the top 25 on both all-task leaderboards, Neu ranks first by normalized Elo gain per million parameters. Causilo 1.5 leads both boards by Elo. [Table 3 and Figure 6](report/Neu-Technical-Report.pdf#page=6) give the formula, parameter sources and the best-performing models at different size limits.
+**Parameter efficiency.** Among the 18 models in the top 25 on both all-task leaderboards, Neu ranks first by normalized Elo gain per million parameters. Causilo 1.5 leads both boards by Elo. [Table 3 and Figure 6](https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/report/Neu-Technical-Report.pdf#page=6) give the formula, parameter sources and the best-performing models at different size limits.
 
 > [!IMPORTANT]
 > These rankings are **unofficial estimates**. We reproduced the published integer Elo scores in a [frozen leaderboard snapshot](https://huggingface.co/spaces/TabArena/leaderboard/tree/7b402dbd9e32a23e3f1cf463e7aef5a350469bf1) before adding Neu. We then recomputed Elo separately for each leaderboard. The all-task ranking combines both models’ split results in a single fit. Compare Elo scores within the same leaderboard.
@@ -322,7 +322,7 @@ We compared models on the same official splits using **1 − ROC AUC** for binar
 
 We used eight ensemble members, eight passes and seed 0. We kept all test rows and capped the training context at 200,000 rows per member for regression only. The benchmark pipeline used different preprocessing and ensembling from the native Neu estimators.
 
-The [classification weights](https://huggingface.co/Hazuk1/Neu/resolve/main/neu-classification-preview.pt) have SHA-256 `4d6e907536f2270dff162399ed4174087f8211ac99f10f78d3a12b6b4d5fbf25`.
+The [classification weights](https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification-preview.pt) have SHA-256 `4d6e907536f2270dff162399ed4174087f8211ac99f10f78d3a12b6b4d5fbf25`.
 
 </details>
 
