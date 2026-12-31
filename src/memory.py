@@ -375,14 +375,20 @@ def estimate_classifier_memory(est, counts, caches, retain, query_rows, sdpa):
     """Estimate batched classifier projections, including temporary one-batch caches.
 
     Persistent K/V bytes are exact. Workspace excludes pandas and recipe fitting.
-    The CUDA classifier encoder uses FP16 for both column projections, whereas the
-    normalized ICL keys are FP32. ECOC shares one categorical mask across codes.
+    Use the retained projections' precision or the current inference precision.
+    ECOC shares one categorical mask across codes.
     """
     if not isinstance(retain, bool):
         raise TypeError("kv_cache must be a boolean")
-    cuda = est.device_.type == "cuda"
-    value_type = torch.float16 if cuda else torch.float32
-    planner = MemoryEstimator(est.model_, sdpa=sdpa, value_dtype=value_type)
+    key_dtype = value_dtype = torch.float32
+    if caches:
+        key, value = caches[0].loops[0][0]
+        key_dtype, value_dtype = key.dtype, value.dtype
+    elif torch.is_autocast_enabled(est.device_.type):
+        value_dtype = torch.get_autocast_dtype(est.device_.type)
+    planner = MemoryEstimator(
+        est.model_, sdpa=sdpa, key_dtype=key_dtype, value_dtype=value_dtype
+    )
     query_rows = min(query_rows, est.batch_size, est._chunk_limit)
     sizes = []
     context = sum(

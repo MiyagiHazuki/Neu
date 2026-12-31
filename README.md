@@ -60,7 +60,7 @@ print(model.classes_)
 print(model.predict_proba(X[256:]).round(3))
 ```
 
-Each row contains probabilities in `model.classes_` order. On CPU the first query has about **99.5%** probability of class **1**. For benchmark inference use CUDA with the default eight members, eight loops and seed 0.
+Each row contains probabilities in `model.classes_` order. On CPU the first query has about **99.5%** probability of class **1**. Both estimators default to FP32 on CPU and CUDA, with eight members, eight loops and seed 0.
 
 ## Model checkpoints
 
@@ -335,7 +335,9 @@ We compared models on the same official splits using **1 − ROC AUC** for binar
 
 We used eight ensemble members, eight passes and seed 0. Each view keeps the full classification context. Regression uses at most 200,000 context rows per member. We retained all test rows.
 
-`NeuClassifier` uses Neu’s own [preprocessing](src/preprocess.py) and [table encoder](src/model/encoder.py). Each member uses at most 500 transformed columns. CUDA inference uses FP16 autocast, with the encoder’s RMSNorm outputs rounded to that precision. It aligns the class logits and averages them before softmax. The benchmark also applies its own outer preprocessing, feature ordering and label encoding before the estimator sees a table. Use those same inputs to compare predictions. CPU inference uses FP32. Low-precision results can vary across GPU architectures.
+`NeuClassifier` uses Neu’s own [preprocessing](src/preprocess.py) and [table encoder](src/model/encoder.py). Each member uses at most 500 transformed columns. Neu aligns the class logits and averages them before softmax. The benchmark also applies its own outer preprocessing, feature ordering and label encoding before the estimator sees a table. Use those same inputs to compare predictions.
+
+The reported classification scores used CUDA FP16 autocast. To use that precision with the current classifier, wrap both `fit` and `predict_proba` in `with torch.autocast("cuda", dtype=torch.float16):`. Use the same precision when building and querying a KV cache. Low-precision results can vary across GPU architectures.
 
 We recomputed the 49 affected BeyondArena splits with the [official group aggregation fix](https://github.com/autogluon/tabarena/blob/149be1ed1b9bb106bce5395423585945b0de04d4/packages/tabarena/src/tabarena/contexts/beyondarena/methods.py#L456-L476). Groups without a time column no longer use the last row as a feature. The other scores come from the same checkpoints on the verified official splits.
 

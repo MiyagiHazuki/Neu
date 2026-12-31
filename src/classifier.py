@@ -118,7 +118,7 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
     categorical_features : sequence of int or str, optional
         Original feature positions or names. By default Neu infers column types.
     device : str, default="auto"
-        CUDA uses FP16 autocast. CPU inference uses FP32.
+        Auto selects CUDA if available and CPU otherwise. Both default to FP32.
     batch_size : int, default=2048
         Maximum query rows per forward pass, subject to the recipe's chunk limit.
     random_state : int, RandomState or None, default=0
@@ -252,14 +252,9 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
     def _prepare_caches(self, counts):
         with self._cache_lock:
             if not hasattr(self, "kv_caches_"):
-                with torch.autocast(
-                    self.device_.type,
-                    dtype=torch.float16,
-                    enabled=self.device_.type == "cuda",
-                ):
-                    self.kv_caches_ = tuple(
-                        batch.prefill(self.model_, counts) for batch in self._members
-                    )
+                self.kv_caches_ = tuple(
+                    batch.prefill(self.model_, counts) for batch in self._members
+                )
             return self.kv_caches_
 
     def predict_proba(self, X, *, thinking: Thinking | None = None) -> np.ndarray:
@@ -276,25 +271,19 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
             ensure_all_finite="allow-nan",
         )
         caches = self._prepare_caches(depths) if self.kv_cache else None
-        with torch.inference_mode(), torch.autocast(self.device_.type, enabled=False):
-            queries = self._recipe.transform(X, values)
+        with torch.inference_mode():
+            with torch.autocast(self.device_.type, enabled=False):
+                queries = self._recipe.transform(X, values)
             outputs = []
             limit = min(self.batch_size, self._chunk_limit)
-            with torch.autocast(
-                self.device_.type,
-                dtype=torch.float16,
-                enabled=self.device_.type == "cuda",
-            ):
-                for i, batch in enumerate(self._members):
-                    cache = (
-                        batch.prefill(self.model_, depths)
-                        if caches is None
-                        else caches[i]
-                    )
-                    outputs.extend(
-                        batch.predict(self.model_, queries, cache, depths, limit)
-                    )
-                    del cache
+            for i, batch in enumerate(self._members):
+                cache = (
+                    batch.prefill(self.model_, depths) if caches is None else caches[i]
+                )
+                outputs.extend(
+                    batch.predict(self.model_, queries, cache, depths, limit)
+                )
+                del cache
 
             # Reduce in the first member's order, then restore classes_ order.
             first = self._class_order[0]
