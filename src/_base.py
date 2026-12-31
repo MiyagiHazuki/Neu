@@ -115,6 +115,24 @@ def _categorical_mask(X, values, categorical_features):
     return mask
 
 
+class _CacheRuntime:
+    """Per-estimator state that must never follow a serialized network.
+
+    SharedWeights saves vars(estimator) directly. Slots keep the derived
+    tensors out of its attribute walk, and pickle rebuilds an empty runtime
+    without touching a live prediction's locks or cache snapshot.
+    """
+
+    __slots__ = ("lock", "caches")
+    caches: tuple[KVCache, ...]
+
+    def __init__(self):
+        self.lock = Lock()
+
+    def __reduce__(self):
+        return type(self), ()
+
+
 class _NeuEstimator(BaseEstimator, ABC):
     """Share a frozen model across feature and target views of a fitted context."""
 
@@ -142,10 +160,8 @@ class _NeuEstimator(BaseEstimator, ABC):
         self.kv_cache = kv_cache
 
     def __getstate__(self):
-        # Cached tensors are derived from the fitted context and tied to one model.
         state = super().__getstate__().copy()
-        state.pop("kv_caches_", None)
-        state.pop("_cache_lock", None)
+        state.pop("_cache_runtime", None)
         return state
 
     def __setstate__(self, state):
@@ -153,7 +169,20 @@ class _NeuEstimator(BaseEstimator, ABC):
         state.setdefault("max_context_size", None)
         super().__setstate__(state)
         if hasattr(self, "model_"):
-            self._cache_lock = Lock()
+            self._cache_runtime = _CacheRuntime()
+
+    @property
+    def _cache_lock(self):
+        return self._cache_runtime.lock
+
+    @property
+    def kv_caches_(self) -> tuple[KVCache, ...]:
+        # The slot stays unset until all members finish building their caches.
+        return self._cache_runtime.caches
+
+    @kv_caches_.setter
+    def kv_caches_(self, caches: tuple[KVCache, ...]) -> None:
+        self._cache_runtime.caches = caches
 
     def set_params(self, **params):
         super().set_params(**params)
@@ -163,9 +192,11 @@ class _NeuEstimator(BaseEstimator, ABC):
 
     def clear_cache(self):
         """Drop caches for future calls. In-flight predictions keep their snapshot."""
-        if hasattr(self, "_cache_lock"):
-            with self._cache_lock:
-                self.__dict__.pop("kv_caches_", None)
+        runtime = getattr(self, "_cache_runtime", None)
+        if runtime is not None:
+            with runtime.lock:
+                if hasattr(runtime, "caches"):
+                    del runtime.caches
         return self
 
     @property
@@ -287,7 +318,7 @@ class _NeuEstimator(BaseEstimator, ABC):
         rng = check_random_state(self.random_state)
         self._draws = rng.random_sample(self.n_estimators)
         self._fit_context(X, values, labels, rng, model)
-        self._cache_lock = Lock()
+        self._cache_runtime = _CacheRuntime()
         self.model_ = model
         if self.kv_cache:
             try:
