@@ -7,7 +7,6 @@ from ..config import config
 from .cache import KVCache
 from .encoder import TableEncoder
 from .icl import LoopedICL
-from .statistics import EquivariantSufficiencyHead
 
 
 class Neu(nn.Module):
@@ -18,9 +17,6 @@ class Neu(nn.Module):
         self.config = cfg
         self.encoder = TableEncoder(cfg)
         self.icl = LoopedICL(cfg)
-        self.sufficiency_head = (
-            EquivariantSufficiencyHead(cfg) if cfg.task == "classification" else None
-        )
 
     def forward(
         self,
@@ -47,19 +43,8 @@ class Neu(nn.Module):
             returns logits before softmax. Regression returns quantile predictions
             on the same scale as y.
         """
-        rows, statistics = self.encoder(
-            x, y, categorical_mask, num_columns, return_statistics=True
-        )
-        predictions = self.icl(rows, y, num_loops=num_loops)
-
-        if self.sufficiency_head is None:
-            return predictions.float()
-
-        # Reuse the context statistics that already conditioned the cells.
-        assert statistics is not None
-        return self.sufficiency_head.correct_logits(
-            predictions, statistics, categorical_mask, num_columns
-        )
+        rows = self.encoder(x, y, categorical_mask, num_columns)
+        return self.icl(rows, y, num_loops=num_loops).float()
 
     @torch.inference_mode()
     def build_cache(
@@ -105,14 +90,5 @@ class Neu(nn.Module):
         depth = self.icl.resolve_depth(
             cache.default_num_loops if num_loops is None else num_loops
         )
-        rows, statistics = self.encoder.from_cache(x, cache.encoder)
-        predictions = self.icl.from_cache(rows, cache, depth).float()
-        if self.sufficiency_head is not None:
-            assert statistics is not None
-            predictions = predictions + self.sufficiency_head(
-                statistics.features,
-                statistics.prior,
-                cache.encoder.categorical_mask,
-                cache.encoder.num_columns,
-            )
-        return predictions
+        rows = self.encoder.from_cache(x, cache.encoder)
+        return self.icl.from_cache(rows, cache, depth).float()

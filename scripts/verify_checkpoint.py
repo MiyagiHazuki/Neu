@@ -1,13 +1,13 @@
-"""Compare a converted Neu state_dict with its original Depth-Pool model.
+"""Verify a native Neu state_dict against the source and saved reference outputs.
 
-From the repository root, supply a trusted training checkout containing
-kumo_a and kumo_depth_v1. Verification imports the original model code and
-requires its dependencies, including sdm. The converter alone does not.
+Use --reference-root for a directory of <task>-<step>.pt fixtures or
+--reference for a specific fixture. Each contains the original training
+model's outputs for verification_tables(), the input digests, seed, source
+checkpoint SHA-256, task and step. No training code is loaded.
 """
 
 import argparse
 import hashlib
-import importlib
 import json
 import sys
 from dataclasses import asdict
@@ -29,45 +29,19 @@ from src.model import Neu
 PRECISIONS = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
-def load_reference(root: Path, checkpoint: Checkpoint) -> tuple[torch.nn.Module, dict]:
-    """Load training parameters under their original names in the original model."""
-    pool = Path("kumo_depth_v1/anchor_stage1")
-    if not (root / pool / "pool.py").is_file():
-        pool = Path("anchor_stage1")
-    files = [
-        Path("kumo_a/model.py"),
-        Path("kumo_a/features.py"),
-        Path("kumo_depth_v1/model.py"),
-        pool / "pool.py",
-    ]
-    if checkpoint.cfg.task == "regression":
-        files.append(pool / "regression/model.py")
-    # The classifier deployment placed anchor_stage1 at the checkout root.
-    hashes = {}
-    for file in files:
-        digest = sha256(root / file)
-        name = file.as_posix()
-        expected = checkpoint.source_hashes.get(name)
-        if expected is None and name.startswith("kumo_depth_v1/anchor_stage1/"):
-            expected = checkpoint.source_hashes.get(name.removeprefix("kumo_depth_v1/"))
-        if expected is not None and digest != expected:
-            raise ValueError(f"Reference file differs from the training run: {file}")
-        hashes[name] = digest
-
-    package = ".".join(pool.parts)
-    sys.path.insert(0, str(root.resolve()))
-    try:
-        if checkpoint.cfg.task == "classification":
-            module = importlib.import_module(f"{package}.pool")
-            model = module.Classifier()
-            model.icl_block = module.AnchoredICL("pool")
-        else:
-            module = importlib.import_module(f"{package}.regression.model")
-            model = module.PoolRegressor()
-    finally:
-        sys.path.pop(0)
-    model.load_state_dict(checkpoint.state, strict=True)
-    return model.eval(), hashes
+def load_reference(path: Path, source: Path, checkpoint: Checkpoint, seed: int) -> dict:
+    """Only accept outputs recorded for these exact weights and verification inputs."""
+    reference = torch.load(path, map_location="cpu", weights_only=True)
+    expected = {
+        "source_sha256": sha256(source),
+        "step": checkpoint.step,
+        "task": checkpoint.cfg.task,
+        "seed": seed,
+    }
+    for key, value in expected.items():
+        if reference.get(key) != value:
+            raise ValueError(f"Reference {key} does not match")
+    return reference["cases"]
 
 
 def load_native(path: Path, checkpoint: Checkpoint) -> Neu:
@@ -120,11 +94,14 @@ def compare(reference, native, precisions, seed):
         for value in inputs:
             digest.update(value.numpy().tobytes())
         shape = (x.size(0), x.size(1) - y.size(1), native.config.output_dim)
+        case = reference[kind]
+        if case["input_sha256"] != digest.hexdigest():
+            raise ValueError(f"Changed verification inputs for {kind}")
         for precision in precisions:
+            expected = case[precision]
             with torch.autocast(
                 "cpu", dtype=PRECISIONS[precision], enabled=precision != "fp32"
             ):
-                expected = reference(*(value.clone() for value in inputs))
                 actual = native(*inputs)
             if actual.shape != shape or expected.shape != shape:
                 raise ValueError(f"Unexpected output shape for {kind} / {precision}")
@@ -153,8 +130,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("native", type=Path)
-    parser.add_argument(
-        "--reference-root", type=Path, required=True, help="Trusted training checkout"
+    outputs = parser.add_mutually_exclusive_group(required=True)
+    outputs.add_argument("--reference", type=Path, help="Saved reference outputs (.pt)")
+    outputs.add_argument(
+        "--reference-root", type=Path, help="Directory of saved reference outputs"
     )
     parser.add_argument("--precision", choices=PRECISIONS, nargs="+", default=["fp32"])
     parser.add_argument("--seed", type=int, default=412)
@@ -165,7 +144,11 @@ def main() -> None:
     torch.set_num_threads(1)
     checkpoint = read_checkpoint(args.source)
     native = load_native(args.native, checkpoint)
-    reference, hashes = load_reference(args.reference_root, checkpoint)
+    path = (
+        args.reference
+        or args.reference_root / f"{checkpoint.cfg.task}-{checkpoint.step}.pt"
+    )
+    reference = load_reference(path, args.source, checkpoint, args.seed)
     checks = compare(reference, native, args.precision, args.seed)
     report = {
         "task": checkpoint.cfg.task,
@@ -177,7 +160,7 @@ def main() -> None:
         "config": asdict(checkpoint.cfg),
         "device": "cpu",
         "torch_version": torch.__version__,
-        "reference_sha256": hashes,
+        "reference_sha256": sha256(path),
         "seed": args.seed,
         "source": args.source.name,
         "source_sha256": sha256(args.source),

@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/neu.svg" width="100%" alt="Neu · Preview · Small core. Deep loops. A tabular foundation model from Chi-SquareLab">
+  <img src="assets/neu.svg" width="100%" alt="Neu · Small core. Deep loops. A tabular foundation model from Chi-SquareLab">
 </p>
 
 <p align="center">
@@ -12,51 +12,74 @@
   <a href="https://huggingface.co/Hazuk1/Neu-Regression#quickstart"><strong>🤗 Regression quickstart</strong></a> &nbsp;·&nbsp;
   <a href="#benchmark-results">Elo rankings</a>
   <br>
-  <a href="https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification-preview.pt">Download classification weights (15.23 MB)</a> &nbsp;·&nbsp;
-  <a href="https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/neu-regression-preview.pt">Download regression weights (17.71 MB)</a>
+  <a href="#model-checkpoints">Model checkpoints</a> &nbsp;·&nbsp;
+  <a href="#license">BSD 3-Clause License</a>
 </p>
 
-# Tabular intelligence at the edge
+# Neu
 
 **Neu** takes its name from the **neutron**. Inspired by the scale of this tiny particle, we at [Chi-SquareLab](https://chi-squarelab.github.io/) designed a compact tabular foundation model for efficient inference on edge devices.
 
-The classifier has **3.78M parameters** and the quantile regressor has **4.40M**. Both use a **Looped Transformer** that can run for one to eight passes with the same weights.
+The classifier has **3.77M trainable parameters** and the quantile regressor has **4.40M**. Both use a **Looped Transformer** that can run for one to eight passes with the same weights.
 
 We introduce **[EvokeAttention](src/model/attention.py)** for efficient information flow across layers and loops. A single attention head weighs just **seven states per row**, even as the table grows.
 
+The 500,000-step classifier was trained from scratch without Cell Statistics. Context labels enter through the encoder and ICL label projections. The ICL readout produces the logits directly. The regressor is unchanged.
+
 > [!NOTE]
-> **Research preview** · Both checkpoints were trained for **500,000 steps**. The [preliminary technical report (PDF)](https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/report/Neu-Technical-Report.pdf) describes Neu's architecture, reports results on 2,816 official splits and estimates how cache size grows with inference depth. The Hugging Face examples show how to predict [class probabilities](https://huggingface.co/Hazuk1/Neu-Classification#classification) and [means and quantiles](https://huggingface.co/Hazuk1/Neu-Regression#regression).
+> The [previous classification release](https://huggingface.co/Hazuk1/Neu-Classification/tree/f6df0e0ac5aeed8d0c4fb6ea06f285c5de1a6019) and [preliminary report](report/Neu-Technical-Report.pdf) describe an earlier architecture. Its classification weights are incompatible with this version.
 
-<details>
-<summary>Run the classifier on CPU</summary>
+## Classification quickstart
 
-The classifier supports 2 to 10 classes. After [installing the dependencies](https://huggingface.co/Hazuk1/Neu-Classification#quickstart), run this example from the repository root. It checks that the downloaded weights match the classifier evaluated below.
+Use Python 3.12 with PyTorch, NumPy, pandas and scikit-learn. Neu runs its own preprocessing and encoder. The model uses ten output channels and supports larger class sets through error-correcting output codes.
+
+Download [neu-classification.pt](https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification.pt?download=true) into a folder named `ckpt` at the repository root. Install the dependencies and run the example from that root.
+
+```sh
+python -m pip install "torch>=2.5" numpy pandas "scikit-learn>=1.6"
+```
 
 ```python
 from hashlib import sha256
 from pathlib import Path
 
-from huggingface_hub import hf_hub_download
 from sklearn.datasets import make_classification
 from src import NeuClassifier
 
-weights = Path(hf_hub_download("Hazuk1/Neu-Classification", "neu-classification-preview.pt"))
-expected = "4d6e907536f2270dff162399ed4174087f8211ac99f10f78d3a12b6b4d5fbf25"
+weights = Path("ckpt/neu-classification.pt")
+expected = "aa084fc1f2f1bd54078122e810b24aafa508fd759596b7ab008be1961f2c6706"
 if sha256(weights.read_bytes()).hexdigest() != expected:
-    raise ValueError("Classifier checksum mismatch. Re-download the weights from Hugging Face.")
+    raise ValueError("Use the 500K classifier without Cell Statistics.")
 
 X, y = make_classification(
     n_samples=260, n_features=8, n_informative=5, n_classes=3, random_state=0
 )
-model = NeuClassifier(model_path=weights, n_estimators=1, device="cpu")
+model = NeuClassifier(device="cpu")
 model.fit(X[:256], y[:256])
 print(model.classes_)
 print(model.predict_proba(X[256:]).round(3))
 ```
 
-Each row contains the probabilities for one query in `model.classes_` order. For the first query, the classifier assigns **99.6%** probability to class **1**.
+Each row contains probabilities in `model.classes_` order. On CPU the first query has about **99.5%** probability of class **1**. For benchmark inference use CUDA with the default eight members, eight loops and seed 0.
 
-</details>
+## Model checkpoints
+
+Both estimators load their final 500,000-step checkpoints from the repository's `ckpt/` directory, regardless of the current working directory. Download only the files you need from Hugging Face. Pass `model_path` to use a different location.
+
+| Estimator | Default checkpoint | Download |
+|:---|:---|:---|
+| `NeuClassifier()` | `ckpt/neu-classification.pt` | [Classification · 15.19 MB](https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification.pt?download=true) |
+| `NeuRegressor()` | `ckpt/neu-regression.pt` | [Regression · 17.71 MB](https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/neu-regression.pt?download=true) |
+
+To populate an empty classifier slot from the original Stage 1 export, install `safetensors` and run the following command. The converter refuses to overwrite an existing file.
+
+```sh
+python -m scripts.convert_checkpoint stage1.safetensors ckpt/neu-classification.pt --sha256 7e05c53fa72e5dcff3166b4cc4a4c9e996eeb296eab311f071fdf45045f8b52d
+```
+
+The SHA-256 above identifies the original Tencent export. The Python example checks the converted file. Conversion validates the architecture, maps every trained tensor and verifies the fixed rotary frequencies.
+
+The [checkpoint verifier](scripts/verify_checkpoint.py) compares the converted tensors with the source file and checks predictions against saved outputs from the training model. Pass the matching reference file via `--reference`. The model, converter and verifier run without the training package.
 
 ## Inside the loop
 
@@ -66,7 +89,7 @@ Neu uses **in-context learning** to predict targets for new rows from labeled ex
 
 1. The encoder runs once. Column attention finds patterns across examples, and row attention connects features within each example. Each row keeps its initial state **E0** across all passes.
 2. Each of the three shared blocks produces two states, **A** after attention to the labeled rows and **H** after the feed-forward layer.
-3. Between passes, [EvokeAttention](src/model/attention.py#L259) uses **H3** to query all seven states of the same row. Neu adds the weighted feedback to **H3** to start the next pass. The [final pass](src/model/icl.py#L113-L130) goes straight to the prediction head.
+3. Between passes, [EvokeAttention](src/model/attention.py#L260) uses **H3** to query all seven states of the same row. Neu adds the weighted feedback to **H3** to start the next pass. The [final pass](src/model/icl.py#L113-L130) goes straight to the prediction head.
 
 ```math
 \begin{aligned}
@@ -87,7 +110,7 @@ Run the [regression example](https://huggingface.co/Hazuk1/Neu-Regression#regres
 import torch
 
 model = NeuRegressor(
-    model_path=weights, n_estimators=1, thinking="medium", random_state=13, device="cpu"
+    n_estimators=1, thinking="medium", random_state=13, device="cpu"
 )
 model.fit(X[:256], y[:256])
 
@@ -108,205 +131,195 @@ print(round(medians[2, 0], 2))  # 17.29
 
 ## Benchmark results
 
-**Neu Preview** ranked **15th of 51** on BeyondArena core2k and **22nd of 118** on TabArena v0.1 across all tasks. We trained the new classifier from scratch for **500,000 steps** and kept the original 500,000-step regressor.
+**Neu ranks 23rd of 109 on TabArena v0.1 and 14th of 44 on BeyondArena core2k** in our all-task replay. These are unofficial estimates for one default configuration of Neu, using the 500K classifier and 500K regressor.
 
-| Neu Preview | BeyondArena rank | Elo | TabArena rank | Elo |
+| Neu | BeyondArena rank | Elo | TabArena rank | Elo |
 |:---|---:|---:|---:|---:|
-| **All tasks** | **15 / 51** | **1225.3** | **22 / 118** | **1594.5** |
-| Classification · 3.78M | 16 / 51 | 1208.4 | 27 / 116 | 1561.0 |
-| Regression · 4.40M | 13 / 50 | 1274.7 | 19 / 112 | 1930.6 |
+| **All tasks** | **14 / 44** | **1232.8** | **23 / 109** | **1671.5** |
+| Classification · 3.77M | 13 / 45 | 1218.3 | 26 / 115 | 1627.3 |
+| Regression · 4.40M | 14 / 44 | 1270.5 | 22 / 111 | 1947.7 |
 
-Compared with the previous classifier on the same splits, classification Elo rose by **21.5** on BeyondArena and **8.5** on TabArena. All-task Elo rose by **15.2** and **7.2**, respectively.
+We used the [official model leaderboards](https://huggingface.co/spaces/TabArena/leaderboard/tree/97c2070a61f36fdd1ab0dfbabefd9784554904fa) with **Include imputed models** turned off. We reproduced all published integer Elo values and their order before adding Neu, then refitted each board with the [official evaluator](https://github.com/autogluon/tabarena/tree/149be1ed1b9bb106bce5395423585945b0de04d4/packages/bencheval). Each all-task fit uses classification and regression errors from the same benchmark.
 
-**Parameter efficiency.** Among the 18 models in the top 25 on both all-task leaderboards, Neu ranks first by normalized Elo gain per million parameters. Causilo 1.5 leads both boards by Elo. [Table 3 and Figure 6](https://huggingface.co/Hazuk1/Neu-Regression/resolve/main/report/Neu-Technical-Report.pdf#page=6) give the formula, parameter sources and the best-performing models at different size limits.
+Each column reports **rank (Elo)** on its own task leaderboard. The website's Summary also excludes entries greyed out on the all-task board. Under that display rule, Neu's classification and regression positions are 25/109 and 22/109 on TabArena, and 13/44 and 14/44 on BeyondArena. All-task positions stay the same.
 
-> [!IMPORTANT]
-> These rankings are **unofficial estimates**. We reproduced the published integer Elo scores in a [frozen leaderboard snapshot](https://huggingface.co/spaces/TabArena/leaderboard/tree/7b402dbd9e32a23e3f1cf463e7aef5a350469bf1) before adding Neu. We then recomputed Elo separately for each leaderboard. The all-task ranking combines both models’ split results in a single fit. Compare Elo scores within the same leaderboard.
-
-The tables show **rank (Elo)**, sorted by all-task rank. We rank models before rounding Elo to one decimal place. Baselines use default settings unless labeled otherwise. A dash marks a model absent from that leaderboard.
+The tables follow the website's integer Elo ordering and show scores to one decimal place. Unmarked entries use the default configuration. A dash indicates that a model does not appear on that board.
 
 <details>
-<summary>BeyondArena core2k · Full rankings (51 entries)</summary>
+<summary>BeyondArena core2k · Full rankings (44 all-task entries)</summary>
 
 | Model | All tasks | Classification | Regression |
 |:---|---:|---:|---:|
-| Causilo 1.5 | 1 (1447.5) | 1 (1425.7) | 1 (1516.8) |
-| Kumo-Tabular | 2 (1429.9) | 2 (1407.1) | 2 (1501.2) |
-| Kumo-Tabular-Medium | 3 (1379.2) | 5 (1358.1) | 3 (1444.0) |
-| TabPFN-3.5 | 4 (1374.8) | 3 (1375.9) | 4 (1383.7) |
-| Seldon | 5 (1360.9) | 4 (1369.3) | 6 (1353.7) |
-| LimiX-2-1016 | 6 (1327.4) | 7 (1325.6) | 8 (1344.2) |
-| Causilo | 7 (1325.3) | 8 (1322.7) | 9 (1342.5) |
-| Kumo-Tabular-Small | 8 (1322.4) | 9 (1303.1) | 5 (1380.8) |
-| TabPFN-3.5-Fast | 9 (1320.2) | 6 (1336.7) | 10 (1295.0) |
-| Seldon-Mini | 10 (1307.2) | 11 (1295.0) | 7 (1346.7) |
-| TabFM | 11 (1275.1) | 10 (1296.9) | 15 (1237.5) |
-| EXAONE-Tabular | 12 (1243.8) | 12 (1245.3) | 14 (1250.9) |
-| TabAbax | 13 (1238.7) | 14 (1220.2) | 11 (1292.7) |
-| TabPFN-3 | 14 (1229.0) | 13 (1231.4) | 16 (1231.7) |
-| **Neu Preview** | **15 (1225.3)** | **16 (1208.4)** | **13 (1274.7)** |
-| RealMLP (tuned + ensembled) | 16 (1222.3) | 17 (1203.2) | 12 (1277.1) |
-| LightPFN-2 | 17 (1212.4) | 15 (1209.2) | 17 (1228.9) |
-| iLTM (tuned + ensembled) | 18 (1181.0) | 19 (1174.8) | 19 (1203.1) |
-| TabPFN-2.6 | 19 (1172.7) | 21 (1171.8) | 22 (1183.1) |
-| TabM (tuned + ensembled) | 20 (1169.8) | 22 (1167.7) | 23 (1181.9) |
-| CatBoost (tuned + ensembled) | 21 (1168.6) | 23 (1166.3) | 24 (1180.5) |
-| TabICLv2 | 22 (1167.4) | 20 (1174.1) | 27 (1159.4) |
-| RealMLP (tuned) | 23 (1166.0) | 27 (1145.4) | 18 (1222.4) |
-| iLTM (tuned) | 24 (1157.8) | 25 (1147.9) | 21 (1188.0) |
-| CatBoost (tuned) | 25 (1156.2) | 24 (1156.0) | 26 (1162.7) |
-| TabPack | 26 (1154.2) | 28 (1140.8) | 20 (1193.0) |
-| LightGBM (tuned + ensembled) | 27 (1145.4) | 30 (1138.5) | 25 (1167.7) |
-| RealTabPFN-2.5 | 28 (1138.7) | 26 (1145.5) | 30 (1129.8) |
-| TabM (tuned) | 29 (1138.3) | 29 (1138.9) | 28 (1143.1) |
-| TabDPT-1.3 | 30 (1122.2) | 31 (1137.1) | 36 (1094.0) |
-| LightGBM (tuned) | 31 (1118.6) | 33 (1110.7) | 29 (1142.7) |
-| CatBoost | 32 (1116.6) | 32 (1117.8) | 32 (1118.7) |
-| XGBoost (tuned + ensembled) | 33 (1109.9) | 34 (1106.5) | 31 (1122.4) |
-| TabM | 34 (1092.8) | 35 (1093.9) | 35 (1095.2) |
-| XGBoost (tuned) | 35 (1090.2) | 36 (1088.9) | 34 (1096.9) |
-| FirePFN | 36 (1089.1) | 18 (1181.1) | — |
-| iLTM | 37 (1063.4) | 38 (1055.3) | 37 (1085.7) |
-| TabSwift | 38 (1046.8) | 37 (1055.9) | 39 (1029.7) |
-| RealMLP | 39 (1046.8) | 39 (1024.7) | 33 (1100.8) |
-| TabDPT | 40 (1028.1) | 40 (1011.1) | 38 (1072.0) |
-| XGBoost | 41 (1000.0) | 41 (1000.0) | 41 (1000.0) |
-| LightGBM | 42 (989.4) | 43 (979.6) | 40 (1011.7) |
-| ExtraTrees (tuned + ensembled) | 43 (985.5) | 42 (993.0) | 42 (967.5) |
-| ExtraTrees (tuned) | 44 (955.2) | 45 (957.4) | 43 (948.7) |
-| RandomForest (tuned + ensembled) | 45 (948.2) | 44 (957.7) | 44 (921.3) |
-| RandomForest (tuned) | 46 (932.2) | 47 (937.5) | 45 (916.3) |
-| Linear (tuned + ensembled) | 47 (908.2) | 46 (947.9) | 48 (798.5) |
-| Linear (tuned) | 48 (875.5) | 48 (918.4) | 49 (750.7) |
-| RandomForest | 49 (873.6) | 49 (889.7) | 47 (828.7) |
-| ExtraTrees | 50 (864.1) | 50 (858.4) | 46 (871.5) |
-| Linear | 51 (808.0) | 51 (855.1) | 50 (656.9) |
+| Causilo 1.5 | 1 (1458.3) | 2 (1429.9) | 1 (1534.3) |
+| TabPOINT | 2 (1454.1) | 1 (1445.4) | 3 (1480.0) |
+| Kumo-Tabular | 3 (1440.3) | 3 (1412.5) | 2 (1515.7) |
+| EXAONE-Tabular-1.5 | 4 (1400.9) | 4 (1382.5) | 4 (1451.6) |
+| Kumo-Tabular-Medium | 5 (1383.9) | 7 (1360.0) | 5 (1449.2) |
+| TabPFN-3.5 | 6 (1379.5) | 5 (1378.7) | 6 (1388.2) |
+| Seldon | 7 (1365.4) | 6 (1373.4) | 8 (1355.5) |
+| TabPFN-3.5-Fast | 8 (1325.4) | 8 (1337.2) | 12 (1306.4) |
+| Causilo | 9 (1324.2) | 9 (1318.0) | 10 (1345.8) |
+| Kumo-Tabular-Small | 10 (1320.9) | 10 (1298.2) | 7 (1383.1) |
+| Seldon-Mini | 11 (1307.8) | 11 (1294.5) | 9 (1346.5) |
+| RealMLP (tuned + ensembled) | 12 (1240.4) | 15 (1211.5) | 11 (1309.2) |
+| TabAbax | 13 (1237.4) | 14 (1216.4) | 13 (1293.6) |
+| **Neu** | **14 (1232.8)** | **13 (1218.3)** | **14 (1270.5)** |
+| TabPFN-3 | 15 (1228.7) | 12 (1228.7) | 17 (1231.9) |
+| LightPFN-2 | 16 (1215.8) | 16 (1208.3) | 16 (1238.2) |
+| iLTM (tuned + ensembled) | 17 (1196.5) | 17 (1182.3) | 18 (1229.0) |
+| TabM (tuned + ensembled) | 18 (1184.6) | 20 (1175.3) | 21 (1205.0) |
+| CatBoost (tuned + ensembled) | 19 (1184.0) | 19 (1175.5) | 22 (1203.7) |
+| RealMLP (tuned) | 20 (1180.4) | 24 (1151.3) | 15 (1249.6) |
+| CatBoost (tuned) | 21 (1170.3) | 22 (1164.7) | 24 (1183.3) |
+| TabICLv2 | 22 (1170.1) | 21 (1173.1) | 25 (1166.1) |
+| iLTM (tuned) | 23 (1170.0) | 23 (1151.9) | 20 (1212.8) |
+| TabPack | 24 (1168.3) | 26 (1147.0) | 19 (1218.7) |
+| LightGBM (tuned + ensembled) | 25 (1160.2) | 25 (1147.4) | 23 (1190.1) |
+| TabM (tuned) | 26 (1149.3) | 27 (1143.9) | 27 (1161.1) |
+| LightGBM (tuned) | 27 (1130.4) | 29 (1117.1) | 26 (1161.3) |
+| CatBoost | 28 (1126.5) | 28 (1123.7) | 29 (1132.8) |
+| XGBoost (tuned + ensembled) | 29 (1121.8) | 30 (1114.5) | 28 (1139.6) |
+| XGBoost (tuned) | 30 (1099.7) | 32 (1095.7) | 31 (1109.7) |
+| TabM | 31 (1099.3) | 31 (1097.1) | 32 (1104.4) |
+| iLTM | 32 (1066.6) | 33 (1053.6) | 33 (1098.4) |
+| RealMLP | 33 (1050.6) | 34 (1024.1) | 30 (1112.9) |
+| XGBoost | 34 (1000.0) | 35 (1000.0) | 35 (1000.0) |
+| ExtraTrees (tuned + ensembled) | 35 (988.9) | 36 (990.6) | 36 (980.3) |
+| LightGBM | 36 (987.2) | 37 (976.4) | 34 (1012.3) |
+| ExtraTrees (tuned) | 37 (958.9) | 38 (956.0) | 37 (962.5) |
+| RandomForest (tuned + ensembled) | 38 (947.9) | 39 (954.5) | 39 (926.4) |
+| RandomForest (tuned) | 39 (934.5) | 41 (935.3) | 38 (927.3) |
+| Linear (tuned + ensembled) | 40 (908.4) | 40 (942.7) | 42 (801.1) |
+| Linear (tuned) | 41 (872.6) | 42 (909.1) | 43 (755.3) |
+| RandomForest | 42 (868.6) | 43 (884.7) | 41 (819.4) |
+| ExtraTrees | 43 (861.7) | 44 (853.4) | 40 (877.5) |
+| Linear | 44 (800.5) | 45 (842.2) | 44 (656.9) |
+| FirePFN | — | 18 (1180.2) | — |
 
 </details>
 
 <details>
-<summary>TabArena v0.1 · Full rankings (118 entries)</summary>
+<summary>TabArena v0.1 · Full rankings (109 all-task entries)</summary>
 
 | Model | All tasks | Classification | Regression |
 |:---|---:|---:|---:|
-| Causilo 1.5 | 1 (2025.2) | 1 (1974.9) | 1 (2543.6) |
-| LimiX-2-1016 | 2 (2001.5) | 2 (1963.8) | 3 (2424.1) |
-| Kumo-Tabular | 3 (1971.7) | 3 (1928.3) | 2 (2430.8) |
-| Kumo-Tabular-Medium | 4 (1908.0) | 5 (1875.7) | 4 (2290.8) |
-| Seldon | 5 (1906.0) | 4 (1888.8) | 7 (2209.5) |
-| TabSil 1.5 | 6 (1890.5) | 6 (1865.2) | 5 (2232.8) |
-| TabPFN-3.5 | 7 (1863.7) | 7 (1845.3) | 8 (2166.6) |
-| Inpriora | 8 (1829.9) | 8 (1793.6) | 6 (2227.8) |
-| Seldon-Mini | 9 (1812.9) | 10 (1787.4) | 10 (2144.5) |
-| Kumo-Tabular-Small | 10 (1796.8) | 12 (1770.6) | 11 (2130.5) |
-| Lattice | 11 (1793.4) | 13 (1763.0) | 9 (2150.8) |
-| TabFM | 12 (1793.1) | 9 (1790.9) | 14 (2011.3) |
-| Causilo | 13 (1775.8) | 14 (1761.3) | 12 (2045.2) |
-| TabPFN-3.5-Fast | 14 (1774.9) | 11 (1779.2) | 17 (1959.6) |
-| Mitra-v2 | 15 (1766.7) | 15 (1760.8) | 15 (1995.0) |
-| EXAONE-Tabular | 16 (1738.7) | 16 (1750.1) | 20 (1887.2) |
-| TabSil | 17 (1722.4) | 17 (1705.6) | 16 (1994.7) |
-| Lattice-tiny | 18 (1674.4) | 19 (1657.4) | 18 (1936.2) |
-| TabAbax | 19 (1669.5) | 20 (1635.0) | 13 (2029.5) |
-| TabPFN-3 | 20 (1624.4) | 22 (1621.6) | 21 (1805.3) |
-| LightPFN-2 | 21 (1617.4) | 21 (1627.3) | 24 (1744.9) |
-| **Neu Preview** | **22 (1594.5)** | **27 (1561.0)** | **19 (1930.6)** |
-| Xiaomi-TabLDM | 23 (1585.2) | 24 (1577.4) | 22 (1787.5) |
-| TabPFN-2.6 | 24 (1574.5) | 25 (1571.4) | 26 (1744.3) |
-| TabICLv2 | 25 (1563.0) | 26 (1569.4) | 29 (1693.9) |
-| TabH2O | 26 (1561.4) | 23 (1583.6) | 35 (1630.8) |
-| RealTabPFN-2.5 (tuned + ensembled) | 27 (1560.5) | 28 (1553.5) | 25 (1744.7) |
-| RealTabPFN-2.5 (tuned) | 28 (1528.0) | 29 (1535.1) | 33 (1645.7) |
-| TabDPT-1.3 | 29 (1520.6) | 31 (1519.1) | 31 (1669.8) |
-| TabM-A (tuned + ensembled) | 30 (1509.7) | 32 (1511.5) | 34 (1641.3) |
-| FTFM | 31 (1500.4) | 18 (1705.1) | — |
-| RealTabPFN-2.5 | 32 (1498.9) | 30 (1520.2) | 39 (1555.2) |
-| RealMLP (tuned + ensembled) | 33 (1475.6) | 34 (1463.6) | 32 (1657.3) |
-| TabDPT-Turbo | 34 (1435.3) | 39 (1420.1) | 36 (1618.9) |
-| TabDPT (tuned + ensembled) | 35 (1432.6) | 46 (1393.1) | 27 (1731.8) |
-| LightPFN | 36 (1423.2) | 35 (1456.6) | 54 (1415.3) |
-| MLP-A (tuned + ensembled) | 37 (1423.0) | 37 (1422.5) | 41 (1541.0) |
-| TabM (tuned + ensembled) | 38 (1421.9) | 36 (1439.3) | 48 (1469.2) |
-| TabM-A (tuned) | 39 (1414.3) | 38 (1422.3) | 44 (1497.9) |
-| RealMLP (tuned) | 40 (1408.4) | 43 (1397.9) | 38 (1565.6) |
-| LightGBM (tuned + ensembled) | 41 (1406.9) | 40 (1411.7) | 45 (1495.9) |
-| CatBoost (tuned + ensembled) | 42 (1398.6) | 42 (1399.1) | 43 (1502.5) |
-| CatBoost (tuned) | 43 (1388.0) | 47 (1390.6) | 47 (1480.5) |
-| TabDPT (tuned) | 44 (1385.1) | 61 (1341.5) | 30 (1683.7) |
-| iLTM (tuned + ensembled) | 45 (1382.6) | 48 (1390.1) | 49 (1453.6) |
-| FirePFN | 46 (1376.2) | 33 (1502.5) | — |
-| TabM (tuned) | 47 (1372.5) | 45 (1393.4) | 59 (1394.3) |
-| ModernNCA (tuned + ensembled) | 48 (1369.4) | 58 (1350.1) | 40 (1551.6) |
-| ChimeraBoost (tuned + ensembled) | 49 (1365.5) | 51 (1372.7) | 50 (1437.2) |
-| LightGBM (tuned) | 50 (1364.7) | 52 (1371.3) | 51 (1434.2) |
-| CatBoost | 51 (1360.8) | 49 (1376.9) | 58 (1397.0) |
-| TabPack | 52 (1358.0) | 62 (1341.3) | 42 (1521.2) |
-| XGBoost (tuned + ensembled) | 53 (1356.7) | 53 (1362.2) | 52 (1426.3) |
-| LimiX | 54 (1349.1) | 44 (1397.5) | 71 (1270.9) |
-| ModernNCA (tuned) | 55 (1340.9) | 57 (1351.5) | 60 (1390.9) |
-| ChimeraBoost (tuned) | 56 (1339.8) | 59 (1347.2) | 56 (1402.6) |
-| xRFM (tuned + ensembled) | 57 (1336.2) | 65 (1320.5) | 46 (1484.6) |
-| TabSwift | 58 (1335.1) | 63 (1338.1) | 53 (1419.5) |
-| XGBoost (tuned) | 59 (1333.3) | 64 (1336.4) | 55 (1405.4) |
-| TabPFNv2 (tuned + ensembled) | 60 (1332.3) | 55 (1358.3) | 64 (1337.1) |
-| CTBoost (tuned + ensembled) | 61 (1326.9) | 50 (1372.8) | 73 (1247.2) |
-| Mitra | 62 (1321.3) | 56 (1357.6) | 69 (1282.1) |
-| TabDPT | 63 (1315.3) | 78 (1266.9) | 37 (1598.7) |
-| TabICL | 64 (1305.8) | 41 (1402.0) | — |
-| ChimeraBoost | 65 (1305.1) | 66 (1318.0) | 63 (1342.4) |
-| MLP-A (tuned) | 66 (1299.8) | 70 (1299.2) | 61 (1385.2) |
-| CTBoost (tuned) | 67 (1297.0) | 60 (1342.9) | 80 (1208.1) |
-| xRFM (tuned) | 68 (1292.8) | 75 (1284.2) | 57 (1400.4) |
-| TabM | 69 (1284.5) | 68 (1303.5) | 66 (1291.9) |
-| iLTM (tuned) | 70 (1283.6) | 74 (1285.8) | 62 (1346.8) |
-| TabPFNv2 (tuned) | 71 (1279.5) | 67 (1311.4) | 72 (1251.4) |
-| BetaTabPFN | 72 (1273.5) | 54 (1359.7) | — |
-| SAP-RPT-OSS | 73 (1271.1) | 72 (1291.3) | 70 (1279.8) |
-| TorchMLP (tuned + ensembled) | 74 (1268.1) | 71 (1294.6) | 74 (1243.4) |
-| TabM-A | 75 (1267.2) | 76 (1283.4) | 68 (1283.0) |
-| EBM (tuned + ensembled) | 76 (1255.4) | 69 (1301.2) | 87 (1161.1) |
-| TabPFNv2 | 77 (1251.6) | 73 (1286.1) | 82 (1200.3) |
-| ModernNCA | 78 (1240.2) | 81 (1242.5) | 67 (1287.1) |
-| EBM (tuned) | 79 (1221.8) | 77 (1267.3) | 93 (1117.9) |
-| RealMLP | 80 (1216.6) | 85 (1228.5) | 77 (1229.8) |
-| PrismBoost (tuned + ensembled) | 81 (1214.4) | 90 (1204.7) | 65 (1299.0) |
-| XGBoost | 82 (1206.6) | 86 (1221.2) | 83 (1196.0) |
-| MLP-A | 83 (1205.3) | 84 (1230.3) | 86 (1166.8) |
-| ExtraTrees (tuned + ensembled) | 84 (1204.3) | 89 (1206.3) | 75 (1238.2) |
-| TorchMLP (tuned) | 85 (1199.9) | 87 (1217.8) | 85 (1189.2) |
-| FastaiMLP (tuned + ensembled) | 86 (1194.5) | 79 (1251.4) | 98 (1028.0) |
-| EBM | 87 (1193.5) | 80 (1244.8) | 95 (1052.7) |
-| APLR (tuned + ensembled) | 88 (1186.5) | 83 (1237.3) | 97 (1035.0) |
-| TabSTAR-v1.1 | 89 (1182.2) | 88 (1207.9) | 90 (1141.7) |
-| LightGBM | 90 (1181.9) | 93 (1182.9) | 79 (1217.1) |
-| ExtraTrees (tuned) | 91 (1181.4) | 94 (1180.8) | 78 (1218.0) |
-| PrismBoost (tuned) | 92 (1181.2) | 96 (1176.6) | 76 (1236.7) |
-| CTBoost | 93 (1177.6) | 82 (1237.5) | 101 (984.4) |
-| RandomForest (tuned + ensembled) | 94 (1172.3) | 95 (1180.7) | 88 (1159.6) |
-| Nori-30M | 95 (1170.7) | — | 23 (1784.3) |
-| Nori | 96 (1158.9) | — | 28 (1702.9) |
-| APLR (tuned) | 97 (1144.8) | 91 (1192.7) | 100 (989.6) |
-| RandomForest (tuned) | 98 (1138.5) | 97 (1149.6) | 92 (1123.1) |
-| FastaiMLP (tuned) | 99 (1137.0) | 92 (1186.6) | 102 (980.4) |
-| PrismBoost | 100 (1126.3) | 101 (1109.9) | 81 (1204.1) |
-| PerpetualBooster (tuned + ensembled) | 101 (1092.4) | 104 (1069.0) | 84 (1190.7) |
-| OrionMSP | 102 (1086.3) | 100 (1116.4) | — |
-| iLTM | 103 (1084.5) | 98 (1142.1) | 106 (861.5) |
-| APLR | 104 (1077.6) | 99 (1136.4) | 107 (850.0) |
-| TorchMLP | 105 (1068.9) | 102 (1081.4) | 96 (1036.7) |
-| PerpetualBooster (tuned) | 106 (1057.7) | 106 (1036.9) | 91 (1135.0) |
-| xRFM | 107 (1044.7) | 110 (1011.9) | 89 (1157.3) |
-| TabFlex | 108 (1011.8) | 109 (1016.5) | — |
-| ExtraTrees | 109 (1010.3) | 112 (992.5) | 94 (1068.5) |
-| FastaiMLP | 110 (1003.7) | 105 (1040.5) | 105 (866.3) |
-| RandomForest | 111 (1000.0) | 111 (1000.0) | 99 (1000.0) |
-| KNN (tuned + ensembled) | 112 (994.8) | 108 (1026.8) | 104 (897.6) |
-| Linear (tuned + ensembled) | 113 (991.7) | 103 (1073.4) | 110 (455.6) |
-| Linear (tuned) | 114 (952.3) | 107 (1029.9) | 111 (417.2) |
-| PerpetualBooster | 115 (934.7) | 114 (931.6) | 103 (933.2) |
-| KNN (tuned) | 116 (892.2) | 115 (919.3) | 108 (799.5) |
-| Linear | 117 (863.3) | 113 (937.7) | 112 (198.6) |
-| KNN | 118 (635.5) | 116 (576.6) | 109 (689.9) |
+| TabPOINT | 1 (2116.2) | 1 (2044.4) | 2 (2542.2) |
+| Causilo 1.5 | 2 (2072.2) | 2 (1990.2) | 1 (2568.8) |
+| LimiX-2-1016 | 3 (2042.6) | 3 (1973.8) | 3 (2459.0) |
+| Kumo-Tabular | 4 (2010.2) | 5 (1938.3) | 5 (2451.8) |
+| EXAONE-Tabular-1.5 | 5 (2007.3) | 6 (1935.5) | 4 (2455.1) |
+| RefineICLV2 | 6 (2003.2) | 4 (1950.7) | 6 (2340.7) |
+| Seldon | 7 (1939.7) | 7 (1899.0) | 10 (2217.1) |
+| Kumo-Tabular-Medium | 8 (1936.3) | 8 (1880.0) | 7 (2296.1) |
+| TabSil 1.5 | 9 (1922.7) | 9 (1872.4) | 8 (2243.9) |
+| TabPFN-3.5 | 10 (1895.8) | 10 (1851.0) | 11 (2182.6) |
+| Inpriora | 11 (1861.5) | 12 (1798.9) | 9 (2241.0) |
+| Seldon-Mini | 12 (1842.7) | 13 (1793.2) | 13 (2156.5) |
+| TabFM | 13 (1827.7) | 11 (1802.1) | 17 (2029.2) |
+| Kumo-Tabular-Small | 14 (1823.7) | 15 (1774.4) | 14 (2142.6) |
+| Lattice | 15 (1822.0) | 17 (1767.5) | 12 (2162.5) |
+| TabPFN-3.5-Fast | 16 (1806.7) | 14 (1784.6) | 20 (1981.3) |
+| Causilo | 17 (1805.4) | 18 (1766.0) | 15 (2062.6) |
+| Mitra-v2 | 18 (1798.2) | 16 (1767.6) | 19 (2012.7) |
+| EXAONE-Tabular | 19 (1767.6) | 19 (1755.3) | 23 (1906.4) |
+| TabSil | 20 (1752.2) | 20 (1712.9) | 18 (2014.3) |
+| Lattice-tiny | 21 (1702.3) | 22 (1663.3) | 21 (1952.9) |
+| TabAbax | 22 (1699.1) | 23 (1642.2) | 16 (2045.9) |
+| **Neu** | **23 (1671.5)** | **26 (1627.3)** | **22 (1947.7)** |
+| TabPFN-3 | 24 (1650.9) | 25 (1627.7) | 24 (1823.4) |
+| LightPFN-2 | 25 (1644.7) | 24 (1634.2) | 27 (1763.0) |
+| Xiaomi-TabLDM | 26 (1614.0) | 28 (1586.1) | 25 (1808.0) |
+| TabPFN-2.6 | 27 (1600.9) | 29 (1577.5) | 29 (1762.6) |
+| TabH2O | 28 (1590.5) | 27 (1592.5) | 38 (1652.0) |
+| TabICLv2 | 29 (1589.6) | 30 (1576.2) | 32 (1712.6) |
+| RealTabPFN-2.5 (tuned + ensembled) | 30 (1584.6) | 31 (1558.1) | 28 (1762.9) |
+| RealTabPFN-2.5 (tuned) | 31 (1551.7) | 32 (1539.9) | 36 (1664.1) |
+| TabDPT-1.3 | 32 (1547.1) | 33 (1528.0) | 34 (1691.0) |
+| TabM-A (tuned + ensembled) | 33 (1539.6) | 35 (1523.1) | 37 (1660.1) |
+| RealTabPFN-2.5 | 34 (1521.7) | 34 (1525.4) | 43 (1571.7) |
+| RealMLP (tuned + ensembled) | 35 (1502.3) | 37 (1473.6) | 35 (1675.6) |
+| TabDPT-Turbo | 36 (1458.3) | 42 (1428.3) | 39 (1639.6) |
+| TabDPT (tuned + ensembled) | 37 (1454.1) | 49 (1399.3) | 30 (1752.8) |
+| MLP-A (tuned + ensembled) | 38 (1448.9) | 40 (1433.3) | 44 (1558.5) |
+| TabM (tuned + ensembled) | 39 (1446.8) | 39 (1449.3) | 51 (1484.4) |
+| LightPFN | 40 (1445.0) | 38 (1464.0) | 57 (1429.4) |
+| TabM-A (tuned) | 41 (1439.0) | 41 (1432.3) | 47 (1514.1) |
+| RealMLP (tuned) | 42 (1432.3) | 45 (1407.4) | 41 (1582.9) |
+| LightGBM (tuned + ensembled) | 43 (1430.6) | 43 (1421.2) | 48 (1512.1) |
+| CatBoost (tuned + ensembled) | 44 (1422.2) | 44 (1408.8) | 46 (1518.4) |
+| CatBoost (tuned) | 45 (1410.6) | 48 (1400.0) | 50 (1495.5) |
+| TabDPT (tuned) | 46 (1404.9) | 62 (1347.1) | 33 (1704.0) |
+| iLTM (tuned + ensembled) | 47 (1403.2) | 50 (1398.4) | 52 (1467.9) |
+| TabM (tuned) | 48 (1394.4) | 46 (1402.6) | 62 (1406.3) |
+| ModernNCA (tuned + ensembled) | 49 (1390.3) | 58 (1357.1) | 42 (1572.9) |
+| ChimeraBoost (tuned + ensembled) | 50 (1387.6) | 52 (1381.9) | 53 (1454.0) |
+| LightGBM (tuned) | 51 (1384.7) | 54 (1379.5) | 54 (1447.9) |
+| CatBoost | 52 (1382.7) | 51 (1387.0) | 61 (1408.5) |
+| TabPack | 53 (1377.1) | 61 (1348.6) | 45 (1538.5) |
+| XGBoost (tuned + ensembled) | 54 (1375.4) | 55 (1370.0) | 55 (1439.5) |
+| LimiX | 55 (1368.2) | 47 (1402.5) | 72 (1281.1) |
+| ChimeraBoost (tuned) | 56 (1359.2) | 59 (1355.1) | 59 (1417.2) |
+| ModernNCA (tuned) | 57 (1359.2) | 57 (1359.5) | 63 (1405.0) |
+| xRFM (tuned + ensembled) | 58 (1354.7) | 65 (1328.1) | 49 (1500.8) |
+| TabSwift | 59 (1353.3) | 63 (1345.0) | 56 (1434.7) |
+| XGBoost (tuned) | 60 (1349.7) | 64 (1342.8) | 58 (1417.7) |
+| CTBoost (tuned + ensembled) | 61 (1347.5) | 53 (1381.3) | 73 (1257.2) |
+| TabDPT | 62 (1332.0) | 75 (1272.7) | 40 (1617.3) |
+| ChimeraBoost | 63 (1323.3) | 66 (1325.3) | 66 (1353.5) |
+| MLP-A (tuned) | 64 (1317.7) | 69 (1306.4) | 64 (1396.9) |
+| CTBoost (tuned) | 65 (1315.1) | 60 (1350.0) | 80 (1215.8) |
+| xRFM (tuned) | 66 (1308.5) | 73 (1291.3) | 60 (1412.2) |
+| TabM | 67 (1300.9) | 67 (1310.2) | 68 (1298.4) |
+| iLTM (tuned) | 68 (1298.2) | 72 (1292.0) | 65 (1355.6) |
+| SAP-RPT-OSS | 69 (1288.9) | 71 (1296.1) | 70 (1294.8) |
+| TorchMLP (tuned + ensembled) | 70 (1283.3) | 70 (1300.3) | 74 (1251.2) |
+| TabM-A | 71 (1283.0) | 74 (1289.4) | 71 (1291.0) |
+| EBM (tuned + ensembled) | 72 (1274.2) | 68 (1308.0) | 85 (1171.5) |
+| ModernNCA | 73 (1249.9) | 80 (1246.1) | 69 (1295.7) |
+| EBM (tuned) | 74 (1238.0) | 76 (1272.4) | 91 (1127.9) |
+| RealMLP | 75 (1228.2) | 84 (1233.5) | 77 (1236.1) |
+| PrismBoost (tuned + ensembled) | 76 (1223.8) | 88 (1209.0) | 67 (1307.2) |
+| MLP-A | 77 (1216.6) | 83 (1235.1) | 86 (1170.3) |
+| XGBoost | 78 (1212.7) | 85 (1225.0) | 82 (1197.5) |
+| TorchMLP (tuned) | 79 (1210.4) | 86 (1221.7) | 83 (1195.4) |
+| ExtraTrees (tuned + ensembled) | 80 (1210.0) | 89 (1207.9) | 75 (1243.0) |
+| FastaiMLP (tuned + ensembled) | 81 (1209.7) | 78 (1256.8) | 97 (1035.8) |
+| EBM | 82 (1208.2) | 79 (1250.0) | 94 (1060.3) |
+| APLR (tuned + ensembled) | 83 (1199.2) | 81 (1242.8) | 95 (1039.9) |
+| TabSTAR-v1.1 | 84 (1194.6) | 87 (1212.8) | 89 (1145.2) |
+| CTBoost | 85 (1188.6) | 82 (1242.0) | 101 (980.4) |
+| LightGBM | 86 (1188.2) | 92 (1186.8) | 79 (1219.2) |
+| PrismBoost (tuned) | 87 (1187.5) | 95 (1179.4) | 76 (1241.2) |
+| ExtraTrees (tuned) | 88 (1185.5) | 93 (1182.6) | 78 (1221.3) |
+| RandomForest (tuned + ensembled) | 89 (1171.8) | 94 (1181.7) | 88 (1156.2) |
+| APLR (tuned) | 90 (1153.7) | 90 (1196.5) | 99 (992.6) |
+| FastaiMLP (tuned) | 91 (1147.8) | 91 (1189.8) | 100 (988.2) |
+| RandomForest (tuned) | 92 (1141.0) | 96 (1150.9) | 92 (1124.7) |
+| PrismBoost | 93 (1128.6) | 100 (1110.4) | 81 (1208.2) |
+| PerpetualBooster (tuned + ensembled) | 94 (1097.2) | 103 (1070.2) | 84 (1193.3) |
+| iLTM | 95 (1091.4) | 97 (1144.0) | 105 (861.5) |
+| APLR | 96 (1087.3) | 98 (1139.4) | 106 (858.4) |
+| TorchMLP | 97 (1069.2) | 101 (1080.6) | 96 (1038.5) |
+| PerpetualBooster (tuned) | 98 (1059.8) | 105 (1037.3) | 90 (1134.9) |
+| xRFM | 99 (1049.7) | 109 (1016.7) | 87 (1159.7) |
+| ExtraTrees | 100 (1013.1) | 111 (993.8) | 93 (1075.2) |
+| FastaiMLP | 101 (1008.2) | 104 (1041.0) | 104 (870.4) |
+| KNN (tuned + ensembled) | 102 (1001.2) | 107 (1024.0) | 103 (906.6) |
+| Linear (tuned + ensembled) | 103 (1000.7) | 102 (1074.3) | 109 (464.7) |
+| RandomForest | 104 (1000.0) | 110 (1000.0) | 98 (1000.0) |
+| Linear (tuned) | 105 (958.6) | 106 (1029.7) | 110 (426.0) |
+| PerpetualBooster | 106 (940.2) | 113 (934.1) | 102 (937.8) |
+| KNN (tuned) | 107 (900.2) | 114 (917.3) | 107 (808.0) |
+| Linear | 108 (866.3) | 112 (936.9) | 111 (208.0) |
+| KNN | 109 (650.7) | 115 (579.8) | 108 (695.0) |
+| FTFM | — | 21 (1709.8) | — |
+| FirePFN | — | 36 (1509.7) | — |
+| BetaTabPFN | — | 56 (1368.9) | — |
+| BoostICL | — | 77 (1263.8) | — |
+| OrionMSP | — | 99 (1118.9) | — |
+| TabFlex | — | 108 (1017.7) | — |
+| Nori-30M | — | — | 26 (1801.7) |
+| Nori | — | — | 31 (1718.8) |
 
 </details>
 
@@ -320,25 +333,35 @@ The tables show **rank (Elo)**, sorted by all-task rank. We rank models before r
 
 We compared models on the same official splits using **1 − ROC AUC** for binary classification, **log loss** for multiclass classification and **RMSE** for regression. Each dataset received equal weight, divided equally among its splits. Neu completed every split.
 
-We used eight ensemble members, eight passes and seed 0. We kept all test rows and capped the training context at 200,000 rows per member for regression only. The benchmark pipeline used different preprocessing and ensembling from the native Neu estimators.
+We used eight ensemble members, eight passes and seed 0. Each view keeps the full classification context. Regression uses at most 200,000 context rows per member. We retained all test rows.
 
-The [classification weights](https://huggingface.co/Hazuk1/Neu-Classification/resolve/main/neu-classification-preview.pt) have SHA-256 `4d6e907536f2270dff162399ed4174087f8211ac99f10f78d3a12b6b4d5fbf25`.
+`NeuClassifier` uses Neu’s own [preprocessing](src/preprocess.py) and [table encoder](src/model/encoder.py). Each member uses at most 500 transformed columns. CUDA inference uses FP16 autocast, with the encoder’s RMSNorm outputs rounded to that precision. It aligns the class logits and averages them before softmax. The benchmark also applies its own outer preprocessing, feature ordering and label encoding before the estimator sees a table. Use those same inputs to compare predictions. CPU inference uses FP32. Low-precision results can vary across GPU architectures.
+
+We recomputed the 49 affected BeyondArena splits with the [official group aggregation fix](https://github.com/autogluon/tabarena/blob/149be1ed1b9bb106bce5395423585945b0de04d4/packages/tabarena/src/tabarena/contexts/beyondarena/methods.py#L456-L476). Groups without a time column no longer use the last row as a feature. The other scores come from the same checkpoints on the verified official splits.
+
+This evaluation used one fixed configuration per task on the outer split. The official maintainers may obtain different results when they run the submitted implementation.
 
 </details>
 
 <details>
 <summary>Regression checkpoint progression</summary>
 
-We evaluated each regression checkpoint separately against the same opponents within each benchmark. The classification and all-task results above cover the final checkpoint only.
+Each checkpoint competed separately against the same default model field. The classification and all-task results above use the final checkpoints only.
 
 | Training steps | BeyondArena rank | Elo | TabArena rank | Elo |
 |---:|---:|---:|---:|---:|
-| 50,000 | 25 | 1164.1 | 38 | 1555.7 |
-| 125,000 | 19 | 1198.0 | 30 | 1677.2 |
-| 250,000 | 14 | 1248.9 | 23 | 1779.1 |
-| 375,000 | 13 | 1261.3 | 19 | 1895.4 |
-| **500,000** | **13** | **1274.7** | **19** | **1930.6** |
+| 50,000 | 24 | 1180.6 | 43 | 1570.9 |
+| 125,000 | 20 | 1207.1 | 33 | 1691.7 |
+| 250,000 | 15 | 1249.8 | 26 | 1794.2 |
+| 375,000 | 14 | 1260.8 | 22 | 1912.4 |
+| **500,000** | **14** | **1270.5** | **22** | **1947.7** |
 
-The preview checkpoint, `neu-regression-preview.pt`, contains the 500,000-step weights in Neu's native format.
+The regression checkpoint, `ckpt/neu-regression.pt`, contains the 500,000-step weights in Neu's native format.
 
 </details>
+
+## License
+
+Neu's original code and model weights are available under the [BSD 3-Clause License](LICENSES/BSD-3-Clause.txt).
+
+The [preprocessing transforms](src/preprocess.py) and [multiclass output codes](src/classifier.py) include adaptations from NVIDIA Structured Data Models 0.3.0 (© 2026 NVIDIA Corporation & affiliates) and TabPFN Extensions (© 2025 Prior Labs GmbH). Those third-party portions retain their [Apache 2.0 terms](LICENSES/Apache-2.0.txt).

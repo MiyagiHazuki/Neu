@@ -17,7 +17,7 @@ from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted, validate_data
 
 from .config import config
-from .memory import MemoryEstimate, MemoryEstimator
+from .memory import MemoryEstimate, MemoryEstimator, estimate_classifier_memory
 from .model import KVCache, Neu
 
 Thinking = Literal["instant", "medium", "high", "max"]
@@ -44,18 +44,13 @@ def _loop_counts(thinking: Thinking, draws: np.ndarray) -> tuple[int, ...]:
 def _checkpoint(model_path: str | Path | None, task: str) -> Path:
     if model_path is not None:
         return Path(model_path).expanduser().resolve()
-    folder = Path(__file__).resolve().parents[1] / "weights"
-    prefix = f"neu-{task}-step"
-    paths = {
-        int(path.stem.removeprefix(prefix)): path
-        for path in folder.glob(f"{prefix}*.pt")
-        if path.stem.removeprefix(prefix).isdigit()
-    }
-    if not paths:
+    checkpoint = Path(__file__).resolve().parents[1] / "ckpt" / f"neu-{task}.pt"
+    if not checkpoint.is_file():
         raise FileNotFoundError(
-            f"Provide model_path pointing to a Neu {task} state_dict"
+            f"Missing Neu {task} checkpoint at {checkpoint}. "
+            "Install the 500K weights there or pass model_path explicitly."
         )
-    return paths[max(paths)]
+    return checkpoint
 
 
 def _validation_input(X):
@@ -165,11 +160,11 @@ class _NeuEstimator(BaseEstimator, ABC):
         kv_cache: bool | None = None,
         sdpa: Literal["math", "fused"] = "math",
     ) -> MemoryEstimate:
-        """Preview device bytes for one request without building or extending caches.
+        """Estimate device bytes for one request without building or extending caches.
 
         query_rows counts distinct queries and defaults to batch_size. Overrides
         are hypothetical. Disabling caching here assumes all caches are released.
-        Cold estimates assume FP32. Existing caches supply their projection dtypes.
+        Estimates use the fitted recipe and its projection precision.
         Choose "fused" only if SDPA avoids materializing attention matrices.
         """
         check_is_fitted(self, "model_")
@@ -186,10 +181,10 @@ class _NeuEstimator(BaseEstimator, ABC):
         )
         use_cache = self.kv_cache if kv_cache is None else kv_cache
         caches = getattr(self, "kv_caches_", ()) if use_cache else ()
-        masks = None
-        if use_cache and self._task == "classification":
-            categorical = self._categorical.cpu()
-            masks = [categorical[order.cpu()].tolist() for order, _ in self._views]
+        if self._task == "classification":
+            return estimate_classifier_memory(
+                self, counts, caches, use_cache, query_rows, sdpa
+            )
         precision = {}
         if caches:
             key, value = caches[0].loops[0][0]
@@ -201,7 +196,6 @@ class _NeuEstimator(BaseEstimator, ABC):
             query_rows=min(query_rows, self.batch_size),
             loop_counts=counts,
             kv_cache=use_cache,
-            categorical_masks=masks,
             cached_loops=tuple(cache.num_loops for cache in caches) or None,
             n_classes=getattr(self, "n_classes_", None),
             constant_target=getattr(self, "_constant_target", False),
@@ -217,6 +211,76 @@ class _NeuEstimator(BaseEstimator, ABC):
         """Current default loop count for each fitted ensemble member."""
         check_is_fitted(self, "model_")
         return _loop_counts(self.thinking, self._draws)
+
+    @abstractmethod
+    def _encode_target(self, y, cfg: config) -> np.ndarray:
+        """Prepare context labels and fit any task-specific target transformation."""
+
+    @abstractmethod
+    def _fit_context(self, X, values, labels, rng, model: Neu) -> None:
+        """Fit the task-specific input recipe and ensemble."""
+
+    def fit(self, X, y):
+        """Load the model and store labeled context without updating its weights."""
+        # A failed refit must not pair a previous model with new preprocessing.
+        self.clear_cache()
+        for attr in ("model_", "category_encoder_", "_recipe", "_members"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+        for name in ("n_estimators", "batch_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.thinking not in _LOOP_RANGES:
+            raise ValueError(f"thinking must be one of {tuple(_LOOP_RANGES)}")
+        if not isinstance(self.kv_cache, bool):
+            raise TypeError("kv_cache must be a boolean")
+
+        values, y = validate_data(
+            self,
+            _validation_input(X),
+            y,
+            dtype=None,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=2,
+            y_numeric=self._task == "regression",
+        )
+        cfg = config(task=self._task)
+        labels = self._encode_target(y, cfg)
+
+        self.categorical_mask_ = _categorical_mask(X, values, self.categorical_features)
+        device = self.device
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device_ = torch.device(device)
+        self.model_path_ = _checkpoint(self.model_path, self._task)
+        state = torch.load(self.model_path_, map_location="cpu", weights_only=True)
+        with torch.random.fork_rng(devices=[]):
+            model = Neu(cfg)
+        try:
+            model.load_state_dict(state, strict=True)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"Incompatible Neu {self._task} checkpoint: {self.model_path_}. "
+                "Use the matching architecture and weights."
+            ) from exc
+
+        rng = check_random_state(self.random_state)
+        self._draws = rng.random_sample(self.n_estimators)
+        self._fit_context(X, values, labels, rng, model)
+        self._cache_lock = Lock()
+        self.model_ = model.eval().requires_grad_(False).to(self.device_)
+        if self.kv_cache:
+            try:
+                self._prepare_caches(self.loop_counts_)
+            except Exception:
+                del self.model_
+                raise
+        return self
+
+
+class _RegressionEstimator(_NeuEstimator):
+    """Context standardization and sign views for quantile regression."""
 
     def _encode(self, values, *, fit):
         if self.categorical_mask_.any():
@@ -244,10 +308,6 @@ class _NeuEstimator(BaseEstimator, ABC):
         return np.clip(scaled, -100, 100).astype(np.float32)
 
     @abstractmethod
-    def _encode_target(self, y, cfg: config) -> np.ndarray:
-        """Prepare context labels and fit any task-specific target transformation."""
-
-    @abstractmethod
     def _target_view(self, rng: np.random.RandomState, first: bool):
         """Return the target transformation for one ensemble member."""
 
@@ -260,35 +320,7 @@ class _NeuEstimator(BaseEstimator, ABC):
     ) -> torch.Tensor:
         """Combine the ensemble predictions for a batch of query rows."""
 
-    def fit(self, X, y):
-        """Load the model and store labeled context without updating its weights."""
-        # A failed refit must not pair a previous model with new preprocessing.
-        self.clear_cache()
-        for attr in ("model_", "category_encoder_"):
-            if hasattr(self, attr):
-                delattr(self, attr)
-        for name in ("n_estimators", "batch_size"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
-        if self.thinking not in _LOOP_RANGES:
-            raise ValueError(f"thinking must be one of {tuple(_LOOP_RANGES)}")
-        if not isinstance(self.kv_cache, bool):
-            raise TypeError("kv_cache must be a boolean")
-
-        values, y = validate_data(
-            self,
-            _validation_input(X),
-            y,
-            dtype=None,
-            ensure_all_finite="allow-nan",
-            ensure_min_samples=2,
-            y_numeric=self._task == "regression",
-        )
-        cfg = config(task=self._task)
-        labels = self._encode_target(y, cfg)
-
-        self.categorical_mask_ = _categorical_mask(X, values, self.categorical_features)
+    def _fit_context(self, X, values, labels, rng, model: Neu) -> None:
         values = self._encode(values, fit=True)
         # Fit the same context-only location and scale used during pretraining.
         keep = (values != values[0]).any(axis=0) & ~np.isnan(values).all(axis=0)
@@ -300,18 +332,6 @@ class _NeuEstimator(BaseEstimator, ABC):
         self.mean_ = np.nanmean(values[:, keep], axis=0)
         self.scale_ = np.nanstd(values[:, keep], axis=0) + 1e-6
 
-        device = self.device
-        if device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.device_ = torch.device(device)
-        self.model_path_ = _checkpoint(self.model_path, self._task)
-        state = torch.load(self.model_path_, map_location="cpu", weights_only=True)
-        with torch.random.fork_rng(devices=[]):
-            model = Neu(cfg)
-        model.load_state_dict(state, strict=True)
-
-        rng = check_random_state(self.random_state)
-        self._draws = rng.random_sample(self.n_estimators)
         self._views = []
         n_features = int(keep.sum())
         for i in range(self.n_estimators):
@@ -324,18 +344,10 @@ class _NeuEstimator(BaseEstimator, ABC):
         self._categorical = torch.as_tensor(
             self.categorical_mask_[keep], device=self.device_
         )
-        self._cache_lock = Lock()
-        self.model_ = model.eval().requires_grad_(False).to(self.device_)
-        if self.kv_cache:
-            self._prepare_caches(self.loop_counts_)
-        return self
 
     def _view_inputs(self, table, index):
         order, transform = self._views[index]
-        if self._task == "classification":
-            labels = transform[self._labels]
-        else:
-            labels = transform * self._labels
+        labels = transform * self._labels
         return (
             table.index_select(1, order).unsqueeze(0),
             labels.unsqueeze(0),

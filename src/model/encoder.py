@@ -8,11 +8,10 @@ from torch import Tensor, nn
 from .. import memory
 from ..config import config
 from .attention import GatedLogScale, LogScale
-from .blocks import EncoderBlock
-from .cache import EncoderCache, ProjectedKV, StatisticsCache
+from .blocks import EncoderBlock, EncoderRMSNorm
+from .cache import EncoderCache, ProjectedKV
 from .embedding import CellEmbedding, LabelEmbedding
 from .pe import RotaryEmbedding
-from .statistics import CellStatistics, CellSufficiencyConditioner
 
 
 class ColumnBlock(nn.Module):
@@ -72,6 +71,50 @@ class ColumnBlock(nn.Module):
     def from_cache(self, cells: Tensor, kv: ProjectedKV) -> Tensor:
         columns = cells.transpose(-3, -2)
         return self.output_block(columns, kv).transpose(-3, -2)
+
+    def update_column_batches(
+        self, cells: Tensor, cache: EncoderCache, layer: int, step: int, prefill: bool
+    ) -> None:
+        """Update a private cell buffer in batches of complete columns."""
+        columns = cells.transpose(-3, -2)
+        leading = columns.shape[:-2]
+        total = math.prod(leading)
+        tables = columns.reshape(-1, *columns.shape[-3:])
+        if not prefill:
+            keys, values = (t.flatten(0, -4) for t in cache.columns[layer])
+
+        for start in range(0, total, step):
+            part = slice(start, min(total, start + step))
+            if len(leading) == 1:
+                group = columns[part]
+            else:
+                index = torch.arange(part.start, part.stop, device=cells.device)
+                table_id, col_id = index // leading[-1], index % leading[-1]
+                group = tables[table_id, col_id]
+            if prefill:
+                # The inducing queries must be batched with the columns here.
+                points = self.inducing_points.expand(len(group), -1, -1)
+                summary = self.inducing_block(points, group)
+                projected = self.output_block.attn.project_kv(
+                    self.output_block.kv_norm(summary)
+                )
+                if start == 0:
+                    shape = (total, *projected.key.shape[-3:])
+                    keys = projected.key.new_empty(shape)
+                    values = projected.value.new_empty(shape)
+                    cache.columns.append(
+                        ProjectedKV(
+                            keys.unflatten(0, leading), values.unflatten(0, leading)
+                        )
+                    )
+                keys[part].copy_(projected.key)
+                values[part].copy_(projected.value)
+            updated = self.output_block(group, ProjectedKV(keys[part], values[part]))
+            if len(leading) == 1:
+                group.copy_(updated)
+            else:
+                tables[table_id, col_id] = updated
+            del updated, group
 
 
 class RowBlock(nn.Module):
@@ -158,10 +201,8 @@ class TableEncoder(nn.Module):
         self.row_blocks = nn.ModuleList(
             RowBlock(cfg) for _ in range(cfg.num_encoder_layers)
         )
-        self.norm = nn.RMSNorm(cfg.embedding_dim)
-        self.cell_conditioner = (
-            CellSufficiencyConditioner(cfg) if cfg.task == "classification" else None
-        )
+        norm = EncoderRMSNorm if cfg.task == "classification" else nn.RMSNorm
+        self.norm = norm(cfg.embedding_dim)
 
     def _context_labels(self, y: Tensor, train_size: int | Tensor) -> Tensor:
         if isinstance(train_size, int):
@@ -181,8 +222,7 @@ class TableEncoder(nn.Module):
         num_columns: Tensor | None = None,
         *,
         train_size: int | Tensor | None = None,
-        return_statistics: bool = False,
-    ) -> Tensor | tuple[Tensor, CellStatistics | None]:
+    ) -> Tensor:
         """Map a batch of tables to row representations.
 
         Args:
@@ -192,12 +232,9 @@ class TableEncoder(nn.Module):
             num_columns: Valid feature count per table, excluding readouts.
             train_size: Valid label count, shared or per table. Defaults to
                 the length of y. Validate GPU lengths before calling.
-            return_statistics: Also return the statistics used for cell corrections.
 
         Returns:
-            Row vectors [..., rows, num_readout_tokens * embedding_dim]. With
-            return_statistics=True, return (vectors, statistics) for classification
-            or (vectors, None) for regression.
+            Row vectors [..., rows, num_readout_tokens * embedding_dim].
         """
         if x.ndim < 2 or y.ndim < 1 or x.shape[:-2] != y.shape[:-1]:
             raise ValueError("x and y must have matching table batch dimensions")
@@ -220,12 +257,7 @@ class TableEncoder(nn.Module):
         elif type(train_size) is not int or not 1 <= train_size <= limit:
             raise ValueError(f"train_size must be in [1, {limit}]")
 
-        vectors, statistics = self._encode(
-            x, y, categorical_mask, num_columns, train_size
-        )
-        if return_statistics:
-            return vectors, statistics
-        return vectors
+        return self._encode(x, y, categorical_mask, num_columns, train_size)
 
     def build_cache(
         self, x: Tensor, y: Tensor, categorical_mask: Tensor, num_columns: Tensor | None
@@ -237,16 +269,13 @@ class TableEncoder(nn.Module):
             if num_columns is None
             else num_columns.to(x.device).clone(),
             impute_mean=self.cell_embedding.context_mean(x, x.size(-2)),
-            statistics=StatisticsCache() if self.cell_conditioner is not None else None,
         )
-        rows, _ = self._encode(
+        rows = self._encode(
             x, y, cache.categorical_mask, cache.num_columns, x.size(-2), cache
         )
         return rows, cache
 
-    def from_cache(
-        self, x: Tensor, cache: EncoderCache
-    ) -> tuple[Tensor, CellStatistics | None]:
+    def from_cache(self, x: Tensor, cache: EncoderCache) -> Tensor:
         """Encode only new query rows, using a completed context cache."""
         return self._encode(
             x, None, cache.categorical_mask, cache.num_columns, None, cache
@@ -260,9 +289,10 @@ class TableEncoder(nn.Module):
         num_columns: Tensor | None,
         train_size: int | Tensor | None,
         cache: EncoderCache | None = None,
-    ) -> tuple[Tensor, CellStatistics | None]:
+    ) -> Tensor:
         rows, columns = x.shape[-2:]
-        row_step, column_step = rows, columns
+        embedding_step, row_step, column_step = rows, rows, columns
+        flat_batches = False
         if (
             not self.training
             and not torch.is_grad_enabled()
@@ -271,35 +301,32 @@ class TableEncoder(nn.Module):
             budget = memory.chunk_memory_limit(x.device)
             if budget is not None and x.numel():
                 batch = math.prod(x.shape[:-2])
-                row_step, column_step = memory.encoder_chunks(
-                    self.config, rows, columns, budget // batch, cached=y is None
+                flat_batches = (
+                    self.config.task == "classification"
+                    and cache is not None
+                    and num_columns is None
+                    and x.is_cuda
+                    and torch.is_autocast_enabled("cuda")
                 )
+                if flat_batches:
+                    embedding_step, row_step, column_step = memory.classifier_chunks(
+                        self.config, x, categorical_mask, budget
+                    )
+                else:
+                    row_step, column_step = memory.encoder_chunks(
+                        self.config, rows, columns, budget // batch, cached=y is None
+                    )
+                    embedding_step = row_step
 
         # All chunks see the same context, including rows outside their slice.
         mean = cache.impute_mean if cache is not None else None
-        if mean is None and row_step < rows:
+        if mean is None and embedding_step < rows:
             assert train_size is not None
             mean = self.cell_embedding.context_mean(x, train_size)
         labels = None
         if y is not None:
             assert train_size is not None
             labels = self._context_labels(y, train_size)
-        statistics = None
-        if self.cell_conditioner is not None:
-            if y is None:
-                assert cache is not None and cache.statistics is not None
-                statistics = self.cell_conditioner.query_statistics(
-                    x, categorical_mask, num_columns, cache.statistics
-                )
-            else:
-                statistics = self.cell_conditioner.statistics(
-                    x,
-                    y,
-                    categorical_mask,
-                    num_columns,
-                    train_size=train_size,
-                    cache=cache.statistics if cache is not None else None,
-                )
 
         def embed(part: slice) -> Tensor:
             if mean is None:
@@ -310,15 +337,6 @@ class TableEncoder(nn.Module):
             else:
                 cells = self.cell_embedding.embed_rows(
                     x[..., part, :], categorical_mask, mean, num_columns
-                )
-            if statistics is not None:
-                cells = cells + self.cell_conditioner(
-                    statistics.features[..., part, :, :],
-                    statistics.prior[..., part, :, :],
-                    categorical_mask,
-                    self.label_embedding.weight,
-                    num_columns,
-                    out_dtype=cells.dtype,
                 )
             if labels is not None:
                 local = labels[..., part, :].to(cells.dtype)
@@ -336,10 +354,10 @@ class TableEncoder(nn.Module):
             return cells
 
         k = self.config.num_readout_tokens
-        if row_step < rows or column_step < columns:
+        if flat_batches or row_step < rows or column_step < columns:
             # Only inference uses this private buffer. Never overwrite input or cache.
-            for start in range(0, rows, row_step):
-                part = slice(start, start + row_step)
+            for start in range(0, rows, embedding_step):
+                part = slice(start, start + embedding_step)
                 cells = embed(part)
                 if start == 0:
                     tokens = cells.new_empty(*x.shape[:-1], k + columns, cells.size(-1))
@@ -347,9 +365,15 @@ class TableEncoder(nn.Module):
                 tokens[..., part, k:, :] = cells
                 del cells
             readouts = self._chunked_layers(
-                tokens, row_step, column_step, train_size, num_columns, cache
+                tokens,
+                row_step,
+                column_step,
+                train_size,
+                num_columns,
+                cache,
+                flat_batches,
             )
-            return self.norm(readouts).flatten(-2), statistics
+            return self.norm(readouts).flatten(-2)
 
         cells = embed(slice(None))
         readouts = self.readout_tokens.expand(*x.shape[:-1], -1, -1)
@@ -370,7 +394,7 @@ class TableEncoder(nn.Module):
                 # Avoid keeping the full row output alive through a small readout view.
                 readouts = readouts.clone()
 
-        return self.norm(readouts).flatten(-2), statistics
+        return self.norm(readouts).flatten(-2)
 
     def _chunked_layers(
         self,
@@ -380,31 +404,40 @@ class TableEncoder(nn.Module):
         train_size: int | Tensor | None,
         num_columns: Tensor | None,
         cache: EncoderCache | None,
+        flat_batches: bool,
     ) -> Tensor:
         """Reuse one token buffer across alternating column and row passes."""
         k = self.config.num_readout_tokens
         cells = tokens[..., k:, :]
         columns = cells.size(-2)
+        column_count = math.prod(cells.shape[:-3]) * columns
+        row_tokens = tokens.flatten(0, -3) if flat_batches else tokens
         layers = zip(self.column_blocks, self.row_blocks, strict=True)
         for i, (column, row) in enumerate(layers):
             # Every column sees its complete context, even in the final partial chunk.
-            for start in range(0, columns, column_step):
-                part = slice(start, start + column_step)
-                group = cells[..., part, :]
-                if cache is None:
-                    group.copy_(column(group, train_size))
-                    continue
-                if train_size is None:
-                    kv = cache.column_slice(i, part)
-                else:
-                    kv = column.project_context(group)
-                    cache.store_columns(i, part, kv)
-                group.copy_(column.from_cache(group, kv))
-                del kv
+            if flat_batches and column_step < column_count:
+                assert cache is not None
+                column.update_column_batches(
+                    cells, cache, i, column_step, train_size is not None
+                )
+            else:
+                for start in range(0, columns, column_step):
+                    part = slice(start, start + column_step)
+                    group = cells[..., part, :]
+                    if cache is None:
+                        group.copy_(column(group, train_size))
+                        continue
+                    if train_size is None:
+                        kv = cache.column_slice(i, part)
+                    else:
+                        kv = column.project_context(group)
+                        cache.store_columns(i, part, kv)
+                    group.copy_(column.from_cache(group, kv))
+                    del kv
 
             # Row attention needs every feature and all readouts for each row.
             last = i == len(self.row_blocks) - 1
-            for group in tokens.split(row_step, dim=-3):
+            for group in row_tokens.split(row_step, dim=-3):
                 output = group[..., :k, :] if last else group
                 output.copy_(row(group, num_columns, readout_only=last))
 

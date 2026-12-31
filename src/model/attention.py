@@ -97,6 +97,7 @@ class MultiHeadAttention(nn.Module):
         query_scaling: nn.Module | None = None,
         rope: nn.Module | None = None,
         qk_norm_eps: float = 1e-6,
+        norm_cls: type[nn.RMSNorm] = nn.RMSNorm,
     ) -> None:
         super().__init__()
         if dim <= 0 or num_heads <= 0 or dim % num_heads != 0:
@@ -110,7 +111,7 @@ class MultiHeadAttention(nn.Module):
         self.kv_proj = nn.Linear(dim, 2 * dim)
         self.out_proj = nn.Linear(dim, dim)
 
-        self.qk_norm = nn.RMSNorm(
+        self.qk_norm = norm_cls(
             self.head_dim, eps=qk_norm_eps, elementwise_affine=False
         )
         self.query_scaling = query_scaling

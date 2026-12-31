@@ -1,5 +1,6 @@
 import math
 
+import torch
 from torch import Tensor, nn
 
 from ..config import config
@@ -40,6 +41,20 @@ def _init_residual_projections(
         nn.init.zeros_(proj.bias)
 
 
+class EncoderRMSNorm(nn.RMSNorm):
+    """Round the normalized output before the next CUDA inference operation."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        result = super().forward(x)
+        if (
+            x.is_cuda
+            and not torch.is_grad_enabled()
+            and torch.is_autocast_enabled("cuda")
+        ):
+            return result.to(torch.get_autocast_dtype("cuda"))
+        return result
+
+
 class EncoderBlock(nn.Module):
     """Pre-norm transformer block for column and row attention."""
 
@@ -53,15 +68,17 @@ class EncoderBlock(nn.Module):
         super().__init__()
         dim = cfg.embedding_dim
 
-        self.query_norm = nn.RMSNorm(dim)
-        self.kv_norm = nn.RMSNorm(dim)
+        norm = EncoderRMSNorm if cfg.task == "classification" else nn.RMSNorm
+        self.query_norm = norm(dim)
+        self.kv_norm = norm(dim)
         self.attn = MultiHeadAttention(
             dim=dim,
             num_heads=cfg.num_encoder_heads,
             query_scaling=query_scaling,
             rope=rope,
+            norm_cls=norm,
         )
-        self.ffn_norm = nn.RMSNorm(dim)
+        self.ffn_norm = norm(dim)
         self.ffn = FeedForward(dim, cfg.encoder_ffn_dim)
 
         # Each encoder layer has two column blocks and one row block.

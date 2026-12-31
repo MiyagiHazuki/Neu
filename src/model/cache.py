@@ -30,32 +30,11 @@ class _LoopState(NamedTuple):
             torch.cuda.current_stream(device).wait_event(self.ready)
 
 
-class Histogram(NamedTuple):
-    """Sorted category keys or quantile edges, and class counts per bucket."""
-
-    boundaries: Tensor
-    counts: Tensor
-
-
-class ColumnHistograms(NamedTuple):
-    categorical: Histogram | None
-    numerical: Histogram | None
-
-
-@dataclass
-class StatisticsCache:
-    """Full-context priors and histograms, without leave-one-out subtraction."""
-
-    prior: Tensor | None = None
-    chunks: list[ColumnHistograms] = field(default_factory=list)
-
-
 @dataclass
 class EncoderCache:
     categorical_mask: Tensor
     num_columns: Tensor | None
     impute_mean: Tensor
-    statistics: StatisticsCache | None
     columns: list[ProjectedKV] = field(default_factory=list)
 
     def column_slice(self, layer: int, part: slice) -> ProjectedKV:
@@ -202,7 +181,7 @@ class KVCache:
             elif isinstance(item, (list, tuple)):
                 for child in item:
                     collect(child)
-            elif isinstance(item, (EncoderCache, StatisticsCache)):
+            elif isinstance(item, EncoderCache):
                 for child in vars(item).values():
                     collect(child)
 

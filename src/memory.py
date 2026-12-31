@@ -31,6 +31,33 @@ def split_size(count: int, item_bytes: int, budget: int) -> int:
     return (count + chunks - 1) // chunks
 
 
+def classifier_chunks(
+    cfg: config, x: torch.Tensor, mask: torch.Tensor, budget: int
+) -> tuple[int, int, int]:
+    """Return the benchmark's embedding, row and column batch limits.
+
+    Embedding chunks preserve table boundaries. Attention chunks span all
+    independent rows or columns across the leading dimensions. Their sizes
+    affect GEMM rounding in mixed precision.
+    """
+    dim = cfg.embedding_dim
+    rows, columns = x.shape[-2:]
+    size = torch.get_autocast_dtype(x.device.type).itemsize
+    frequencies = cfg.num_frequencies * cfg.feature_group_size
+    fixed = mask.numel() * (4 * frequencies + size * dim * (2 * frequencies + 1))
+    per_row = (x.numel() // rows) * 2 * size * (frequencies + dim)
+    embedding = max(1, (budget - fixed) // per_row)
+
+    def limit(length: int) -> int:
+        return min(65_535, max(1, budget // (8 * size * dim * length)))
+
+    return (
+        embedding,
+        limit(columns + cfg.num_readout_tokens),
+        limit(max(rows, cfg.num_inducing_points)),
+    )
+
+
 def _encoder_costs(cfg: config, rows: int, columns: int, cached: bool, dense: bool):
     """FP32 workspace per independent row and column, in bytes."""
     dim, heads = cfg.embedding_dim, cfg.num_encoder_heads
@@ -69,12 +96,11 @@ class CacheEstimate:
     column_bytes: int
     icl_bytes: int
     pending_bytes: int
-    statistics_bytes: int
     metadata_bytes: int
 
     @property
     def encoder_bytes(self) -> int:
-        return self.column_bytes + self.statistics_bytes + self.metadata_bytes
+        return self.column_bytes + self.metadata_bytes
 
     @property
     def total_bytes(self) -> int:
@@ -142,41 +168,23 @@ class MemoryEstimator:
         self._budget = chunk_memory_limit(next(model.parameters()).device)
         self.sdpa = sdpa
         self._kv_size = key_dtype.itemsize + value_dtype.itemsize
+        # CUDA classification rounds both column projections to the activation
+        # dtype. ICL keys still use their own normalization precision.
+        self._column_kv_size = (
+            2 * value_dtype.itemsize
+            if self.cfg.task == "classification" and next(model.parameters()).is_cuda
+            else self._kv_size
+        )
         self._state_size = value_dtype.itemsize
         self.model_bytes = sum(
             t.nbytes for t in (*model.parameters(), *model.buffers())
         )
-        conditioner = model.encoder.cell_conditioner
-        if conditioner is not None:
-            self._chunk_cols = conditioner.chunk_cols
-            self._edges = conditioner.q_grid.numel()
 
     def _depth(self, depth: int) -> int:
         depth = _positive(depth, "num_loops")
         if depth > self.cfg.num_loops:
             raise ValueError(f"num_loops cannot exceed {self.cfg.num_loops}")
         return depth
-
-    def _statistics_bytes(
-        self, rows: int, columns: int, mask: Sequence[bool] | None
-    ) -> int:
-        if self.cfg.task == "regression":
-            return 0
-        classes = self.cfg.max_num_classes
-        # FP32 boundaries, int32 counts and one FP32 prior per table.
-        numeric = self._edges + (self._edges + 2) * classes
-        categorical = rows + (rows + 1) * classes
-        if mask is None:
-            return 4 * (classes + columns * numeric)
-        elements = classes
-        for start in range(0, columns, self._chunk_cols):
-            chunk = mask[start : start + self._chunk_cols]
-            # A mixed chunk stores BOTH histograms for every column in it.
-            if any(chunk):
-                elements += len(chunk) * categorical
-            if not all(chunk):
-                elements += len(chunk) * numeric
-        return 4 * elements
 
     def estimate_cache(
         self,
@@ -186,7 +194,7 @@ class MemoryEstimator:
         *,
         categorical_mask: Sequence[bool] | None = None,
     ) -> CacheEstimate:
-        """Estimate one view in its permuted column order. Default to numeric."""
+        """Column types do not change retained cache size."""
         rows = _positive(context_rows, "context_rows")
         columns = _positive(n_features, "n_features")
         depth = self._depth(num_loops)
@@ -201,10 +209,9 @@ class MemoryEstimator:
         # Only the latest E0, A1, H1, ... are needed to resume a partial run.
         candidates = 1 + 2 * cfg.num_icl_layers if depth < cfg.num_loops else 0
         return CacheEstimate(
-            column_bytes=self._kv_size * summaries * cfg.num_encoder_layers,
+            column_bytes=self._column_kv_size * summaries * cfg.num_encoder_layers,
             icl_bytes=self._kv_size * states * cfg.num_icl_layers * depth,
             pending_bytes=self._state_size * states * candidates,
-            statistics_bytes=self._statistics_bytes(rows, columns, categorical_mask),
             metadata_bytes=columns * (4 + 1),  # FP32 imputation mean and bool mask
         )
 
@@ -263,7 +270,7 @@ class MemoryEstimator:
         n_classes: int | None = None,
         constant_target: bool = False,
     ) -> MemoryEstimate:
-        """Preview one serial ensemble batch. Masks follow each view's column order.
+        """Estimate one serial ensemble batch. Masks follow each view's column order.
 
         Omit cached_loops for a cold build and categorical_masks for numeric data.
         """
@@ -299,8 +306,6 @@ class MemoryEstimator:
             peak = resident + table + (0 if kv_cache else 4 * queries * columns)
             return MemoryEstimate(self.model_bytes, context_bytes, (), 0, peak)
 
-        stats = 4 * (columns * (3 * classes + 3) + classes) if classes else 0
-
         def view_cache(i, depth):
             return self.estimate_cache(
                 context, columns, depth, categorical_mask=masks[i]
@@ -317,9 +322,9 @@ class MemoryEstimator:
                         context, columns, False, cache.column_bytes
                     )
                     icl = self._icl_peak(context, context, depth, prefill=True)
-                    build = inputs + cache.statistics_bytes + cache.metadata_bytes
+                    build = inputs + cache.metadata_bytes
                     build += max(
-                        encoder + context * stats,
+                        encoder,
                         cache.column_bytes + icl + 4 * context * cfg.row_dim,
                     )
                     prefill = max(prefill, resident + build)
@@ -328,13 +333,11 @@ class MemoryEstimator:
 
         output = queries * (8 * observed if classes else 4 * cfg.output_dim)
         head = 4 * queries * (cfg.icl_dim + 2 * cfg.head_hidden_dim + cfg.output_dim)
-        if classes:
-            head = max(head, 4 * queries * columns * (76 * classes + 8))
         encoder = self._encoder_peak(rows, columns, kv_cache)
         peak = resident
         for i, depth in enumerate(depths):
             live = table + (table if kv_cache else inputs + 4 * queries * columns)
-            live += i * output + rows * stats
+            live += i * output
             peak = max(peak, resident + live + encoder)
             live += 4 * rows * cfg.row_dim
             if cached_loops is not None and depth > cached_loops[i]:
@@ -360,3 +363,66 @@ class MemoryEstimator:
         return MemoryEstimate(
             self.model_bytes, context_bytes, tuple(caches), prefill, peak
         )
+
+
+def estimate_classifier_memory(est, counts, caches, retain, query_rows, sdpa):
+    """Estimate batched classifier projections, including temporary one-batch caches.
+
+    Persistent K/V bytes are exact. Workspace excludes pandas and recipe fitting.
+    The CUDA classifier encoder uses FP16 for both column projections, whereas the
+    normalized ICL keys are FP32. ECOC shares one categorical mask across codes.
+    """
+    if not isinstance(retain, bool):
+        raise TypeError("kv_cache must be a boolean")
+    cuda = est.device_.type == "cuda"
+    value_type = torch.float16 if cuda else torch.float32
+    planner = MemoryEstimator(est.model_, sdpa=sdpa, value_dtype=value_type)
+    query_rows = min(query_rows, est.batch_size, est._chunk_limit)
+    sizes = []
+    context = sum(
+        t.nbytes
+        for m in est._members
+        for t in (m.context, m.labels, m.categorical, m.codebook)
+        if t is not None
+    )
+    resident = planner.model_bytes + context
+    prefill = peak = 0
+    for i, group in enumerate(est._members):
+        n, width = group.context.shape[-2:]
+        depth = max(counts[group.members])
+        previous = caches[i].num_loops if caches else 0
+        total_depth = max(depth, previous)
+        members = group.members.stop - group.members.start
+        copies = members if group.codebook is None else len(group.codebook)
+        one = planner.estimate_cache(n, width, total_depth)
+        col = copies * one.column_bytes
+        size = CacheEstimate(
+            column_bytes=col,
+            icl_bytes=copies * one.icl_bytes,
+            pending_bytes=copies * one.pending_bytes,
+            metadata_bytes=width * (4 * copies + members),
+        )
+        if retain:
+            sizes.append(size)
+        # Context projections are built transiently even without a persistent cache.
+        if not caches:
+            workspace = max(
+                planner._encoder_peak(n, width, False),
+                planner._icl_peak(n, n, depth, prefill=True),
+            )
+            prefill = max(prefill, resident + size.total_bytes + copies * workspace)
+        if previous and depth > previous:
+            peak = max(
+                peak,
+                resident
+                + caches[i].nbytes
+                + copies * planner._icl_peak(n, n, depth, prefill=True),
+            )
+        workspace = max(
+            planner._encoder_peak(query_rows, width, True),
+            planner._icl_peak(query_rows, n, depth, cached=True),
+        )
+        peak = max(peak, resident + size.total_bytes + copies * workspace)
+        if retain:
+            resident += size.total_bytes
+    return MemoryEstimate(planner.model_bytes, context, tuple(sizes), prefill, peak)

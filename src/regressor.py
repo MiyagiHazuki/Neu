@@ -7,18 +7,18 @@ import torch
 from sklearn.base import RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
-from ._base import Thinking, _NeuEstimator
+from ._base import Thinking, _RegressionEstimator
 from .config import config
 
 
-class NeuRegressor(RegressorMixin, _NeuEstimator):
+class NeuRegressor(RegressorMixin, _RegressionEstimator):
     """Predict a continuous target from a labeled context using frozen Neu weights.
 
     Parameters
     ----------
     model_path : str or Path, optional
-        Native Neu regression state_dict. Defaults to the highest numbered
-        neu-regression-step*.pt in the local weights directory.
+        Native Neu regression state_dict. Defaults to the 500K regressor in
+        ckpt/neu-regression.pt.
     n_estimators : int, default=8
         Number of views. The first preserves column order and target sign.
         Subsequent views permute columns and randomly flip the standardized

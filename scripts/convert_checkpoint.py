@@ -1,8 +1,8 @@
 """Convert a seven-state Depth-Pool checkpoint to a bare Neu state_dict.
 
 Run from the repository root:
-    python -m scripts.convert_checkpoint stage1.safetensors weights/model.pt
-    python -m scripts.convert_checkpoint resume.pt weights/model.pt
+    python -m scripts.convert_checkpoint stage1.safetensors ckpt/neu-classification.pt
+    python -m scripts.convert_checkpoint resume.pt ckpt/neu-regression.pt
 
 The source metadata identifies the task and architecture. No training checkout
 is required for conversion. Use verify_checkpoint.py for output comparisons.
@@ -44,7 +44,7 @@ def _check_architecture(cfg: config, arch: dict) -> None:
     # The fixed-anchor and six-state variants can have exactly the same tensors.
     classification = cfg.task == "classification"
     expected = {
-        "model": "depth_six_anchor_clf" if classification else "depth_six_anchor_reg",
+        "model": "neu_pool_no_stats_clf" if classification else "depth_six_anchor_reg",
         "input_anchor": "pool",
         "depth_pool": ["E0", "A1", "H1", "A2", "H2", "A3", "H3"],
         "query_source": "H3",
@@ -64,8 +64,18 @@ def _check_architecture(cfg: config, arch: dict) -> None:
         "head_hidden": cfg.head_hidden_dim,
         ("classes" if classification else "quantiles"): cfg.output_dim,
     }
+    if classification:
+        expected.update(
+            parameters=3_773_318,
+            # Literal provenance recorded in the original export, not an import.
+            encoder="sdm-0.3.0 RowEmbedding",
+            label_projection="onehot_linear",
+            output_norm="LayerNorm",
+            class_stats_input=False,
+            class_stats_logits=False,
+        )
     for field, value in expected.items():
-        if arch.get(field) != value:
+        if arch.get(field) != value or type(arch.get(field)) is not type(value):
             raise ValueError(
                 f"Incompatible {field}: expected {value!r}, got {arch.get(field)!r}"
             )
@@ -118,10 +128,6 @@ def read_checkpoint(path: Path) -> Checkpoint:
 def _rename(key: str, task: str) -> str:
     """Translate the original model namespaces without changing tensor layouts."""
     prefix, _, name = key.partition(".")
-    if prefix == "cell_suff":
-        return "encoder.cell_conditioner." + name
-    if prefix == "suff_head":
-        return "sufficiency_head." + name
     if prefix == "row_embedding":
         if name == "readout_token":
             return "encoder.readout_tokens"
