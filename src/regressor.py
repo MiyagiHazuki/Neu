@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import torch
 from sklearn.base import RegressorMixin
@@ -31,9 +33,13 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
     device : str, default="auto"
         PyTorch device. Auto selects CUDA if available and CPU otherwise.
     batch_size : int, default=512
-        Maximum real queries per batch. All context rows are retained.
+        Maximum real queries per batch, independent of the context limit.
+    max_context_size : int or None, default=200000
+        Maximum labeled rows per ensemble member. None uses every training
+        row. Larger tables are shuffled in repeated passes at fit time and
+        each member takes a consecutive slice. All query rows are predicted.
     random_state : int, RandomState or None, default=0
-        Controls loop draws, column permutations and target signs.
+        Controls context sampling, loop draws, column permutations and target signs.
     kv_cache : bool, default=False
         Cache context projections for each view at fit time. Deeper predictions
         extend the cache. Use clear_cache() to release the extra memory.
@@ -46,15 +52,44 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         Effective depths of the fitted ensemble at the current thinking level.
     model_path_ : Path
         Checkpoint selected at fit time.
+    context_size_ : int
+        Number of training rows selected for each ensemble member.
 
     Notes
     -----
-    The fitted estimator retains the transformed training data as context.
+    Preprocessing uses the full training table before context sampling.
+    The fitted estimator retains the transformed training data and reuses
+    the same member samples across batches and cache rebuilds.
     Serializing the estimator also serializes that data. Per quantile level,
     floor(0.2 * n_estimators) predictions are trimmed from each tail.
     """
 
     _task = "regression"
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path | None = None,
+        n_estimators: int = 8,
+        thinking: Thinking = "max",
+        categorical_features=None,
+        device: str = "auto",
+        batch_size: int = 512,
+        random_state=0,
+        kv_cache: bool = False,
+        max_context_size: int | None = 200_000,
+    ):
+        super().__init__(
+            model_path=model_path,
+            n_estimators=n_estimators,
+            thinking=thinking,
+            categorical_features=categorical_features,
+            device=device,
+            batch_size=batch_size,
+            random_state=random_state,
+            kv_cache=kv_cache,
+        )
+        self.max_context_size = max_context_size
 
     def _encode_target(self, y, cfg: config) -> np.ndarray:
         values = np.asarray(y, dtype=np.float64)
@@ -76,7 +111,7 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         return 1 if first or rng.randint(2) == 0 else -1
 
     def _predict_batch(self, table, counts, caches):
-        n_query = len(table) if caches is not None else len(table) - len(self._context)
+        n_query = len(table)
         if self._constant_target:
             return torch.full(
                 (n_query, len(self.quantile_levels_)),

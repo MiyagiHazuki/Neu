@@ -103,7 +103,7 @@ class _MemberBatch:
 
 
 class NeuClassifier(ClassifierMixin, _NeuEstimator):
-    """Classify with the same eight-member recipe as the Arena evaluation.
+    """Classify query rows using an ensemble of labeled Neu contexts.
 
     Parameters
     ----------
@@ -122,14 +122,24 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
     batch_size : int, default=2048
         Maximum query rows per forward pass, subject to the recipe's chunk limit.
     random_state : int, RandomState or None, default=0
-        Seed for view transformations and inference depths.
+        Seed for context sampling, view transformations and inference depths.
     kv_cache : bool, default=False
         Retain context projections across predict calls. By default only the
         current estimator batch's projections are kept during prediction.
+    max_context_size : int or None, default=200000
+        Maximum labeled rows per member. Larger tables are shuffled in
+        repeated passes at fit time and each member takes a consecutive
+        slice. None uses all training rows. All query rows are predicted.
+
+    Attributes
+    ----------
+    context_size_ : int
+        Number of training rows selected for each ensemble member.
 
     Notes
     -----
-    Each view uses at most 500 transformed columns. Neu uses error-correcting
+    Preprocessing and class encoding use the full training table. Each
+    view uses at most 500 transformed columns. Neu uses error-correcting
     output codes above ten classes. A fitted estimator retains context data.
     """
 
@@ -146,6 +156,7 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
         batch_size: int = 2048,
         random_state=0,
         kv_cache: bool = False,
+        max_context_size: int | None = 200_000,
     ):
         super().__init__(
             model_path=model_path,
@@ -157,6 +168,12 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
             random_state=random_state,
             kv_cache=kv_cache,
         )
+        self.max_context_size = max_context_size
+
+    @property
+    def context_size_(self) -> int:
+        check_is_fitted(self, "model_")
+        return self._members[0].context.size(-2)
 
     def _encode_target(self, y, cfg: config) -> np.ndarray:
         check_classification_targets(y)
@@ -187,8 +204,11 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
         explicit = (
             self.categorical_mask_ if self.categorical_features is not None else None
         )
+        indices = self._sample_context(len(values), rng)
         with torch.autocast(self.device_.type, enabled=False):
-            views = self._recipe.fit_transform(X, values, explicit, gen)
+            views = self._recipe.fit_transform(
+                X, values, explicit, gen, context_indices=indices
+            )
         self.categorical_mask_ = self._recipe.categorical_mask.copy()
         rows, width = values.shape
         capacity = model.config.max_num_classes
@@ -212,11 +232,15 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
         for start in range(0, count, group):
             span = slice(start, min(start + group, count))
             codes = _draw_codebook(k, capacity, gen) if k > capacity else None
+            member_labels = []
+            for i in range(span.start, span.stop):
+                y = target if indices is None else target.index_select(0, indices[i])
+                member_labels.append((y - shifts[i]) % k)
             self._members.append(
                 _MemberBatch(
                     span,
                     _batch(views[span]),
-                    _batch([(target - shift) % k for shift in shifts[span]]),
+                    _batch(member_labels),
                     _batch(self._recipe.masks[span]),
                     _batch(self._class_order[span]),
                     codes,

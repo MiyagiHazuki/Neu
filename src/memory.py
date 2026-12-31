@@ -269,10 +269,13 @@ class MemoryEstimator:
         cached_loops: Sequence[int] | None = None,
         n_classes: int | None = None,
         constant_target: bool = False,
+        context_bytes: int | None = None,
     ) -> MemoryEstimate:
         """Estimate one serial ensemble batch. Masks follow each view's column order.
 
         Omit cached_loops for a cold build and categorical_masks for numeric data.
+        For subsampled views, context_rows counts rows per member and context_bytes
+        includes the full retained table and its sampling indices.
         """
         context = _positive(context_rows, "context_rows")
         columns = _positive(n_features, "n_features")
@@ -296,7 +299,10 @@ class MemoryEstimator:
             raise ValueError("Invalid n_classes for this model")
         # Shared table, labels, categorical mask and member permutations.
         inputs = 4 * context * columns + context * (8 if classes else 4) + columns
-        context_bytes = inputs + 8 * members * (columns + observed)
+        if context_bytes is None:
+            context_bytes = inputs + 8 * members * (columns + observed)
+        else:
+            context_bytes = _positive(context_bytes, "context_bytes")
         resident = self.model_bytes + context_bytes
         rows = queries if kv_cache else context + queries
         table = 4 * rows * columns

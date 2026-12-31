@@ -129,6 +129,8 @@ class _NeuEstimator(BaseEstimator, ABC):
         return state
 
     def __setstate__(self, state):
+        # Estimators saved before context limits used the complete table.
+        state.setdefault("max_context_size", None)
         super().__setstate__(state)
         if hasattr(self, "model_"):
             self._cache_lock = Lock()
@@ -191,7 +193,8 @@ class _NeuEstimator(BaseEstimator, ABC):
             precision = {"key_dtype": key.dtype, "value_dtype": value.dtype}
         estimator = MemoryEstimator(self.model_, sdpa=sdpa, **precision)
         return estimator.estimate(
-            context_rows=len(self._context),
+            context_rows=self.context_size_,
+            context_bytes=self._context_bytes(),
             n_features=self._context.size(1),
             query_rows=min(query_rows, self.batch_size),
             loop_counts=counts,
@@ -227,7 +230,10 @@ class _NeuEstimator(BaseEstimator, ABC):
         for attr in ("model_", "category_encoder_", "_recipe", "_members"):
             if hasattr(self, attr):
                 delattr(self, attr)
-        for name in ("n_estimators", "batch_size"):
+        sizes = ("n_estimators", "batch_size")
+        if self.max_context_size is not None:
+            sizes += ("max_context_size",)
+        for name in sizes:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -278,9 +284,47 @@ class _NeuEstimator(BaseEstimator, ABC):
                 raise
         return self
 
+    def _sample_context(self, n_rows, rng):
+        if self.max_context_size is None or n_rows <= self.max_context_size:
+            return None
+        # Match the Arena sampling order on every device without advancing
+        # torch's global RNG or changing the draws for the ensemble views.
+        seed = (
+            int(self.random_state)
+            if isinstance(self.random_state, Integral)
+            else int(rng.randint(2**31))
+        )
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        count = int(self.n_estimators) * int(self.max_context_size)
+        indices = torch.empty(count, dtype=torch.long, device="cpu")
+        for start in range(0, count, n_rows):
+            draw = torch.randperm(n_rows, generator=generator, device="cpu")
+            chunk = indices[start : start + n_rows]
+            chunk.copy_(draw[: len(chunk)])
+        return indices.view(int(self.n_estimators), -1).to(self.device_)
+
 
 class _RegressionEstimator(_NeuEstimator):
     """Context standardization and sign views for quantile regression."""
+
+    def __setstate__(self, state):
+        state.setdefault("_context_indices", None)
+        super().__setstate__(state)
+
+    @property
+    def context_size_(self) -> int:
+        check_is_fitted(self, "model_")
+        if self._context_indices is None:
+            return len(self._context)
+        return self._context_indices.size(1)
+
+    def _context_bytes(self):
+        # The cache scales with one member's rows, but the table is shared.
+        total = self._context.nbytes + self._labels.nbytes + self._categorical.nbytes
+        total += sum(order.nbytes for order, _ in self._views)
+        if self._context_indices is not None:
+            total += self._context_indices.nbytes
+        return total
 
     def _encode(self, values, *, fit):
         if self.categorical_mask_.any():
@@ -344,13 +388,18 @@ class _RegressionEstimator(_NeuEstimator):
         self._categorical = torch.as_tensor(
             self.categorical_mask_[keep], device=self.device_
         )
+        self._context_indices = self._sample_context(len(values), rng)
 
     def _view_inputs(self, table, index):
         order, transform = self._views[index]
-        labels = transform * self._labels
+        labels = self._labels
+        if self._context_indices is not None:
+            rows = self._context_indices[index]
+            table = table.index_select(0, rows)
+            labels = labels.index_select(0, rows)
         return (
             table.index_select(1, order).unsqueeze(0),
-            labels.unsqueeze(0),
+            (transform * labels).unsqueeze(0),
             self._categorical[order].unsqueeze(0),
         )
 
@@ -370,15 +419,18 @@ class _RegressionEstimator(_NeuEstimator):
             return self.kv_caches_
 
     def _forward_view(self, table, index, depth, caches):
-        """The cached path receives only queries, ordered like the fitted context."""
+        """Append the complete query batch only after selecting this view's context."""
+        order, _ = self._views[index]
+        queries = table.index_select(1, order).unsqueeze(0)
         if caches is not None:
-            order, _ = self._views[index]
-            queries = table.index_select(1, order).unsqueeze(0)
             return self.model_.predict_cached(queries, caches[index], num_loops=depth)[
                 0
             ]
+        context, labels, mask = self._view_inputs(self._context, index)
         return self.model_(
-            *self._view_inputs(table, index),
+            torch.cat((context, queries), dim=1),
+            labels,
+            mask,
             num_loops=depth,
         )[0]
 
@@ -413,8 +465,6 @@ class _RegressionEstimator(_NeuEstimator):
         results = []
         for batch in queries.split(int(self.batch_size)):
             table = batch.to(self.device_)
-            if caches is None:
-                table = torch.cat((self._context, table), dim=0)
             output = self._predict_batch(table, counts, caches).cpu().numpy()
             results.append(output if reduce_batch is None else reduce_batch(output))
         return np.concatenate(results, axis=0)[inverse.reshape(-1)]

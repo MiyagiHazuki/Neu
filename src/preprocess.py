@@ -278,7 +278,9 @@ class ClassificationPreprocessor:
         cat = torch.stack(counts + encoded, dim=1).float() if encoded else x[:, :0]
         return x, cat
 
-    def fit_transform(self, X, values, mask, generator) -> tuple[Tensor, ...]:
+    def fit_transform(
+        self, X, values, mask, generator, *, context_indices: Tensor | None = None
+    ) -> tuple[Tensor, ...]:
         df = _frame(X, values)
         self.categorical_mask = (
             np.array([_categorical(df.iloc[:, i]) for i in range(df.shape[1])])
@@ -309,15 +311,24 @@ class ClassificationPreprocessor:
         rows = torch.randperm(width, device=self.device, generator=generator)[:500]
         self.orders = [base[(i - rows) % width] for i in range(self.count)]
         self.masks = [types[order] for order in self.orders]
-        return self._views(x, cat)
+        return self._views(x, cat, context_indices)
 
-    def _views(self, x: Tensor, cat: Tensor) -> tuple[Tensor, ...]:
+    def _views(
+        self, x: Tensor, cat: Tensor, context_indices: Tensor | None = None
+    ) -> tuple[Tensor, ...]:
         numbers = self.numeric.transform(x)
         categories = self.categorical.transform(cat)
         views = []
         for i, order in enumerate(self.orders):
-            values = numbers[i % len(numbers)] * self.signs[i]
+            values = numbers[i % len(numbers)]
             codes = categories[i % len(categories)]
+            # Select training rows before materializing each member's view.
+            # Query transforms always use every row.
+            if context_indices is not None:
+                rows = context_indices[i]
+                values = values.index_select(0, rows)
+                codes = codes.index_select(0, rows)
+            values = values * self.signs[i]
             views.append(
                 torch.cat((values, codes), dim=1).index_select(1, order).float()
             )
