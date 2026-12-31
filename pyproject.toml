@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chi-square-neu"
+version = "0.0.0+500k"
+description = "Neu classifiers and regressors for tabular in-context learning"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "BSD-3-Clause AND Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "torch>=2.5",
+    "numpy",
+    "pandas",
+    "scikit-learn>=1.6",
+]
+
+[tool.setuptools]
+packages = ["neu", "neu.model"]
+package-dir = { neu = "src" }
+include-package-data = false
