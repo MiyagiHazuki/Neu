@@ -1,5 +1,5 @@
 # Transforms adapted for Neu from NVIDIA Structured Data Models 0.3.0.
-# See README.md and LICENSES/Apache-2.0.txt for attribution.
+# See the License section of README.md for attribution and terms.
 """Context-fitted classification views for Neu.
 
 Each four-member cycle uses identity, Yeo-Johnson, robust scaling with

@@ -19,7 +19,7 @@ from .model import KVCache, Neu
 from .preprocess import ClassificationPreprocessor
 
 # Output coding adapted for Neu from NVIDIA Structured Data Models and
-# TabPFN Extensions. See README.md and LICENSES/Apache-2.0.txt for attribution.
+# TabPFN Extensions. See the License section of README.md for attribution and terms.
 def _draw_codebook(
     classes: int, capacity: int, generator: torch.Generator
 ) -> torch.Tensor:
