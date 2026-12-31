@@ -53,6 +53,26 @@ def _checkpoint(model_path: str | Path | None, task: str) -> Path:
     return checkpoint
 
 
+def _load_network(
+    *,
+    task: Literal["classification", "regression"],
+    model_path: str,
+    device: str,
+) -> Neu:
+    """Load a frozen Neu network independently of any fitted context."""
+    state = torch.load(model_path, map_location="cpu", weights_only=True)
+    with torch.random.fork_rng(devices=[]):
+        model = Neu(config(task=task))
+    try:
+        model.load_state_dict(state, strict=True)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Incompatible Neu {task} checkpoint: {model_path}. "
+            "Use the matching architecture and weights."
+        ) from exc
+    return model.eval().requires_grad_(False).to(device)
+
+
 def _validation_input(X):
     # Keep DataFrame column names while preventing nullable numeric dtypes
     # from coercing adjacent string categories to floats during validation.
@@ -260,22 +280,15 @@ class _NeuEstimator(BaseEstimator, ABC):
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device_ = torch.device(device)
         self.model_path_ = _checkpoint(self.model_path, self._task)
-        state = torch.load(self.model_path_, map_location="cpu", weights_only=True)
-        with torch.random.fork_rng(devices=[]):
-            model = Neu(cfg)
-        try:
-            model.load_state_dict(state, strict=True)
-        except RuntimeError as exc:
-            raise ValueError(
-                f"Incompatible Neu {self._task} checkpoint: {self.model_path_}. "
-                "Use the matching architecture and weights."
-            ) from exc
+        model = _load_network(
+            task=self._task, model_path=str(self.model_path_), device=str(self.device_)
+        )
 
         rng = check_random_state(self.random_state)
         self._draws = rng.random_sample(self.n_estimators)
         self._fit_context(X, values, labels, rng, model)
         self._cache_lock = Lock()
-        self.model_ = model.eval().requires_grad_(False).to(self.device_)
+        self.model_ = model
         if self.kv_cache:
             try:
                 self._prepare_caches(self.loop_counts_)
