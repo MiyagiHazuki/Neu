@@ -89,13 +89,20 @@ class LoopedICL(nn.Module):
             assert self.evoke is not None
             x = x + self.evoke(pending)
 
+        final = step + 1 == self.num_loops
         states = [pending[0]]
         projections = []
-        for block in self.blocks:
+        for layer, block in enumerate(self.blocks):
+            if final and layer + 1 == len(self.blocks):
+                # Queries only need the keys and values of this visit. No later
+                # block or loop consumes the final context attention or FFN.
+                projections.append(block.attn.project_kv(block.attn_norm(x)))
+                return tuple(projections), ()
             a, x, kv = block.forward_cached(x)
             projections.append(kv)
-            states.extend((a, x))
-        return tuple(projections), tuple(states) if step + 1 < self.num_loops else ()
+            if not final:
+                states.extend((a, x))
+        return tuple(projections), tuple(states)
 
     def from_cache(self, rows: Tensor, cache: KVCache, depth: int) -> Tensor:
         self.extend_cache(cache, depth)

@@ -72,6 +72,22 @@ class ColumnBlock(nn.Module):
         columns = cells.transpose(-3, -2)
         return self.output_block(columns, kv).transpose(-3, -2)
 
+    def update_columns(self, cells, step, train_size, cache, layer, offset=0):
+        """Update a contiguous range of columns, retaining the global cache order."""
+        for start in range(0, cells.size(-2), step):
+            group = cells[..., start : start + step, :]
+            if cache is None:
+                group.copy_(self(group, train_size))
+                continue
+            part = slice(offset + start, offset + start + group.size(-2))
+            if train_size is None:
+                kv = cache.column_slice(layer, part)
+            else:
+                kv = self.project_context(group)
+                cache.store_columns(layer, part, kv)
+            group.copy_(self.from_cache(group, kv))
+            del kv
+
     def update_column_batches(
         self, cells: Tensor, cache: EncoderCache, layer: int, step: int, prefill: bool
     ) -> None:
@@ -360,7 +376,35 @@ class TableEncoder(nn.Module):
                 part = slice(start, start + embedding_step)
                 cells = embed(part)
                 if start == 0:
-                    tokens = cells.new_empty(*x.shape[:-1], k + columns, cells.size(-1))
+                    shape = (*x.shape[:-1], k + columns, cells.size(-1))
+                    size = math.prod(shape) * cells.element_size()
+                    if (
+                        x.is_cuda
+                        and size > budget
+                        and size > torch.cuda.mem_get_info(x.device)[0]
+                        and torch.cuda.memory_reserved(x.device)
+                        - torch.cuda.memory_allocated(x.device)
+                        > budget
+                    ):
+                        # Release idle preprocessing and previous-view blocks
+                        # before allocating bands with a different size class.
+                        with torch.cuda.device(x.device):
+                            torch.cuda.empty_cache()
+                    if memory.use_host_storage(x.device, size):
+                        readouts = self._staged_layers(
+                            cells,
+                            embed,
+                            rows,
+                            embedding_step,
+                            row_step,
+                            column_step,
+                            train_size,
+                            num_columns,
+                            cache,
+                            budget,
+                        )
+                        return self.norm(readouts).flatten(-2)
+                    tokens = cells.new_empty(shape)
                     tokens[..., :k, :] = self.readout_tokens
                 tokens[..., part, k:, :] = cells
                 del cells
@@ -421,19 +465,7 @@ class TableEncoder(nn.Module):
                     cells, cache, i, column_step, train_size is not None
                 )
             else:
-                for start in range(0, columns, column_step):
-                    part = slice(start, start + column_step)
-                    group = cells[..., part, :]
-                    if cache is None:
-                        group.copy_(column(group, train_size))
-                        continue
-                    if train_size is None:
-                        kv = cache.column_slice(i, part)
-                    else:
-                        kv = column.project_context(group)
-                        cache.store_columns(i, part, kv)
-                    group.copy_(column.from_cache(group, kv))
-                    del kv
+                column.update_columns(cells, column_step, train_size, cache, i)
 
             # Row attention needs every feature and all readouts for each row.
             last = i == len(self.row_blocks) - 1
@@ -442,3 +474,90 @@ class TableEncoder(nn.Module):
                 output.copy_(row(group, num_columns, readout_only=last))
 
         return tokens[..., :k, :]
+
+    def _staged_layers(
+        self,
+        first,
+        embed,
+        rows,
+        embedding_step,
+        row_step,
+        column_step,
+        train_size,
+        num_columns,
+        cache,
+        budget,
+    ):
+        """Keep as many full-height column bands as fit on CUDA.
+
+        Host bands are contiguous on the long axis. Transfers use larger tiles
+        than the attention batches so we never copy one strided column at a
+        time through PCIe. Readouts stay on the device throughout.
+        """
+        *batch, _, width, dim = first.shape
+        k = self.config.num_readout_tokens
+        device = first.device
+        cell_bytes = math.prod(batch) * dim * first.element_size()
+        tile_bytes = budget // 2
+        band = column_step * max(1, tile_bytes // (rows * cell_bytes * column_step))
+        readouts = (
+            self.readout_tokens.to(first.dtype).expand(*batch, rows, k, dim).clone()
+        )
+        bands = []
+        for start in range(0, width, band):
+            count = min(band, width - start)
+            host = memory.use_host_storage(
+                device, rows * count * cell_bytes, cache=True
+            )
+            storage = first.new_empty(
+                (*batch, rows, count, dim), device="cpu" if host else device
+            )
+            bands.append((start, storage))
+
+        def row_tiles(step):
+            size = step * max(1, tile_bytes // (step * (width + k) * cell_bytes))
+            for start in range(0, rows, size):
+                part = slice(start, min(rows, start + size))
+                yield part, first.new_empty((*batch, part.stop - start, width + k, dim))
+
+        def store(part, tokens):
+            for start, storage in bands:
+                source = tokens[..., k + start : k + start + storage.size(-2), :]
+                storage[..., part, :, :].copy_(
+                    source if storage.is_cuda else source.contiguous()
+                )
+
+        for part, tokens in row_tiles(embedding_step):
+            for start in range(part.start, part.stop, embedding_step):
+                block = (
+                    first if start == 0 else embed(slice(start, start + embedding_step))
+                )
+                pos = start - part.start
+                tokens[..., pos : pos + block.size(-3), k:, :].copy_(block)
+                del block
+            store(part, tokens)
+            del tokens
+
+        for i, (column, row) in enumerate(
+            zip(self.column_blocks, self.row_blocks, strict=True)
+        ):
+            for offset, storage in bands:
+                block = storage.to(device)
+                column.update_columns(block, column_step, train_size, cache, i, offset)
+                if not storage.is_cuda:
+                    storage.copy_(block)
+                del block
+            last = i == len(self.row_blocks) - 1
+            for part, tokens in row_tiles(row_step):
+                tokens[..., :k, :].copy_(readouts[..., part, :, :])
+                for offset, storage in bands:
+                    dest = tokens[..., k + offset : k + offset + storage.size(-2), :]
+                    dest.copy_(storage[..., part, :, :].to(device))
+                for group in tokens.split(row_step, dim=-3):
+                    output = group[..., :k, :] if last else group
+                    output.copy_(row(group, num_columns, readout_only=last))
+                readouts[..., part, :, :].copy_(tokens[..., :k, :])
+                if not last:
+                    store(part, tokens)
+                del tokens, dest, group, output
+        return readouts

@@ -18,6 +18,7 @@ from .config import config
 from .model import KVCache, Neu
 from .preprocess import ClassificationPreprocessor
 
+
 # Output coding adapted for Neu from NVIDIA Structured Data Models and
 # TabPFN Extensions. See the License section of README.md for attribution and terms.
 def _draw_codebook(
@@ -83,6 +84,7 @@ class _MemberBatch:
         x = _batch(queries[self.members])
         if self.codebook is not None:
             x = x.expand(len(self.codebook), *x.shape)
+        cache = cache.stage(model, x, max(order))
         parts = []
         for part in x.split(chunk_size, dim=-2):
             scores = {}
@@ -126,6 +128,8 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
     kv_cache : bool, default=False
         Retain context projections across predict calls. By default only the
         current estimator batch's projections are kept during prediction.
+        Large CUDA ensembles store projections in CPU RAM and load each
+        estimator batch once for all of its query rows when space permits.
     max_context_size : int or None, default=200000
         Maximum labeled rows per member. Larger tables are shuffled in
         repeated passes at fit time and each member takes a consecutive
@@ -252,8 +256,9 @@ class NeuClassifier(ClassifierMixin, _NeuEstimator):
     def _prepare_caches(self, counts):
         with self._cache_lock:
             if not hasattr(self, "kv_caches_"):
-                self.kv_caches_ = tuple(
-                    batch.prefill(self.model_, counts) for batch in self._members
+                self.kv_caches_ = self._retain_caches(
+                    (batch.prefill(self.model_, counts) for batch in self._members),
+                    len(self._members),
                 )
             return self.kv_caches_
 

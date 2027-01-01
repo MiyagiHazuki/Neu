@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
+
+from .. import memory
 
 
 class ProjectedKV(NamedTuple):
@@ -16,6 +18,13 @@ class ProjectedKV(NamedTuple):
 
     key: Tensor
     value: Tensor
+
+    def to(self, device: torch.device) -> ProjectedKV:
+        # Finish host copies before publishing a snapshot to other readers.
+        return ProjectedKV(
+            self.key.to(device, non_blocking=device.type == "cuda"),
+            self.value.to(device, non_blocking=device.type == "cuda"),
+        )
 
 
 class _LoopState(NamedTuple):
@@ -130,6 +139,50 @@ class KVCache:
         """Number of context passes currently available for reuse."""
         return len(self.loops)
 
+    @property
+    def on_host(self) -> bool:
+        """The input metadata stays on the compute device."""
+        return self.encoder.impute_mean.is_cuda and self.encoder.columns[0].key.is_cpu
+
+    def _copy_projections(self, device: torch.device, depth: int) -> KVCache:
+        state = self._state
+        state.wait(self.encoder.impute_mean.device)
+        encoder = replace(
+            self.encoder, columns=[pair.to(device) for pair in self.encoder.columns]
+        )
+        # A shallower request does not pull later loops onto the GPU. Keep
+        # their CPU references so even the staged snapshot remains valid.
+        loops = (
+            tuple(
+                tuple(pair.to(device) for pair in loop) for loop in state.loops[:depth]
+            )
+            + state.loops[depth:]
+        )
+        pending = tuple(t.cpu() for t in state.pending)
+        ready = (
+            torch.cuda.current_stream(device).record_event()
+            if device.type == "cuda"
+            else None
+        )
+        return replace(self, encoder=encoder, _state=_LoopState(loops, pending, ready))
+
+    def offload(self) -> KVCache:
+        """Store a completed view's projections in RAM before publishing it."""
+        if not self.encoder.impute_mean.is_cuda or self.on_host:
+            return self
+        return self._copy_projections(torch.device("cpu"), self.num_loops)
+
+    def stage(self, model, query: Tensor, depth: int) -> KVCache:
+        """Transfer a view once for all its query batches, if it fits."""
+        if not self.on_host:
+            return self
+        self.validate(model, query)
+        model.icl.extend_cache(self, depth)
+        if self.nbytes > memory.available_cuda_bytes(query.device) // 2:
+            # Keep the block-at-a-time fallback on constrained devices.
+            return self
+        return self._copy_projections(query.device, depth)
+
     def ensure_depth(
         self,
         depth: int,
@@ -156,15 +209,23 @@ class KVCache:
             )
 
             loops = list(state.loops)
-            pending = state.pending
+            pending = tuple(t.to(device) for t in state.pending)
             if stream is not None:
                 # The old candidates may be freed before this stream finishes.
                 for tensor in pending:
                     tensor.record_stream(stream)
             while len(loops) < depth:
                 projections, pending = step(len(loops), pending)
+                # Finished loop projections are read-only until query time.
+                # Spill before building the next loop, even on lazy extension.
+                if self.on_host or memory.use_host_storage(device, 0, cache=True):
+                    projections = tuple(
+                        ProjectedKV(k.cpu(), v.cpu()) for k, v in projections
+                    )
                 loops.append(projections)
 
+            if self.on_host:
+                pending = tuple(t.cpu() for t in pending)
             # Publish K/V, continuation states and CUDA readiness as one snapshot.
             ready = stream.record_event() if stream is not None else None
             self._state = _LoopState(tuple(loops), pending, ready)

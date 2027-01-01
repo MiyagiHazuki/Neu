@@ -17,7 +17,12 @@ from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted, validate_data
 
 from .config import config
-from .memory import MemoryEstimate, MemoryEstimator, estimate_classifier_memory
+from .memory import (
+    MemoryEstimate,
+    MemoryEstimator,
+    estimate_classifier_memory,
+    prefer_host_cache,
+)
 from .model import KVCache, Neu
 
 Thinking = Literal["instant", "medium", "high", "max"]
@@ -123,7 +128,7 @@ class _CacheRuntime:
     without touching a live prediction's locks or cache snapshot.
     """
 
-    __slots__ = ("lock", "caches")
+    __slots__ = ("caches", "lock")
     caches: tuple[KVCache, ...]
 
     def __init__(self):
@@ -199,6 +204,18 @@ class _NeuEstimator(BaseEstimator, ABC):
                     del runtime.caches
         return self
 
+    def _retain_caches(self, builds, groups: int) -> tuple[KVCache, ...]:
+        """Offload completed views immediately, without first accumulating them on CUDA."""
+        result = []
+        offload = False
+        for cache in builds:
+            if not result and self.device_.type == "cuda":
+                # The first view is already included in the live allocation.
+                offload = prefer_host_cache(self.device_, (groups - 1) * cache.nbytes)
+            result.append(cache.offload() if offload else cache)
+            del cache
+        return tuple(result)
+
     @property
     def cache_size_bytes_(self) -> int:
         """Total tensor storage retained by the fitted ensemble's KV caches."""
@@ -213,11 +230,13 @@ class _NeuEstimator(BaseEstimator, ABC):
         kv_cache: bool | None = None,
         sdpa: Literal["math", "fused"] = "math",
     ) -> MemoryEstimate:
-        """Estimate device bytes for one request without building or extending caches.
+        """Estimate bytes before CPU offload without building or extending caches.
 
         query_rows counts distinct queries and defaults to batch_size. Overrides
         are hypothetical. Disabling caching here assumes all caches are released.
         Estimates use the fitted recipe and its projection precision.
+        Large CUDA requests may hold the token buffer and some cached K/V
+        in host RAM, so these totals are not a minimum VRAM requirement.
         Choose "fused" only if SDPA avoids materializing attention matrices.
         """
         check_is_fitted(self, "model_")
@@ -243,16 +262,32 @@ class _NeuEstimator(BaseEstimator, ABC):
             key, value = caches[0].loops[0][0]
             precision = {"key_dtype": key.dtype, "value_dtype": value.dtype}
         estimator = MemoryEstimator(self.model_, sdpa=sdpa, **precision)
-        return estimator.estimate(
+        window = self._stream_window(counts, caches or None)
+        transient = bool(window and use_cache is False)
+        plan = estimator.estimate(
             context_rows=self.context_size_,
             context_bytes=self._context_bytes(),
             n_features=self._context.size(1),
             query_rows=min(query_rows, self.batch_size),
-            loop_counts=counts,
-            kv_cache=use_cache,
+            loop_counts=(max(counts),) if transient else counts,
+            kv_cache=True if transient else use_cache,
             cached_loops=tuple(cache.num_loops for cache in caches) or None,
             n_classes=getattr(self, "n_classes_", None),
             constant_target=getattr(self, "_constant_target", False),
+        )
+        if not window:
+            return plan
+        # A temporary view consumes memory during prefill and prediction but
+        # contributes nothing to the fitted estimator's persistent cache.
+        per_row = len(counts) * self.model_.config.num_quantiles * 4
+        staging = min(query_rows, window) * per_row
+        reduction = 4 * min(query_rows, self.batch_size) * per_row
+        return MemoryEstimate(
+            plan.model_bytes,
+            plan.context_bytes,
+            () if transient else plan.caches,
+            plan.prefill_peak_bytes + (staging if transient else 0),
+            staging + max(plan.predict_peak_bytes, plan.resident_bytes + reduction),
         )
 
     def __sklearn_tags__(self):
@@ -318,6 +353,9 @@ class _NeuEstimator(BaseEstimator, ABC):
         rng = check_random_state(self.random_state)
         self._draws = rng.random_sample(self.n_estimators)
         self._fit_context(X, values, labels, rng, model)
+        # A mixed DataFrame can have a large temporary object array. Do not
+        # retain it alongside the encoder bands and the fitted view caches.
+        del values
         self._cache_runtime = _CacheRuntime()
         self.model_ = model
         if self.kv_cache:
@@ -454,11 +492,14 @@ class _RegressionEstimator(_NeuEstimator):
             return ()
         with self._cache_lock:
             if not hasattr(self, "kv_caches_"):
-                self.kv_caches_ = tuple(
-                    self.model_.build_cache(
-                        *self._view_inputs(self._context, i), num_loops=depth
-                    )
-                    for i, depth in enumerate(counts)
+                self.kv_caches_ = self._retain_caches(
+                    (
+                        self.model_.build_cache(
+                            *self._view_inputs(self._context, i), num_loops=depth
+                        )
+                        for i, depth in enumerate(counts)
+                    ),
+                    len(counts),
                 )
             return self.kv_caches_
 
@@ -507,8 +548,11 @@ class _RegressionEstimator(_NeuEstimator):
         # Retain one snapshot across all batches, even if clear_cache() runs.
         caches = self._prepare_caches(counts) if self.kv_cache else None
         results = []
-        for batch in queries.split(int(self.batch_size)):
-            table = batch.to(self.device_)
-            output = self._predict_batch(table, counts, caches).cpu().numpy()
+        for prediction in self._predict_batches(queries, counts, caches):
+            output = prediction.cpu().numpy()
             results.append(output if reduce_batch is None else reduce_batch(output))
         return np.concatenate(results, axis=0)[inverse.reshape(-1)]
+
+    def _predict_batches(self, queries, counts, caches):
+        for batch in queries.split(int(self.batch_size)):
+            yield self._predict_batch(batch.to(self.device_), counts, caches)

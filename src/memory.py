@@ -20,8 +20,37 @@ def chunk_memory_limit(device: torch.device) -> int | None:
     if device.type != "cuda":
         return None
     total = torch.cuda.get_device_properties(device).total_memory
-    fraction = torch.cuda.get_per_process_memory_fraction(device)
+    fraction = torch.cuda.get_per_process_memory_fraction(device.index)
     return int(total * fraction * 0.05)
+
+
+def available_cuda_bytes(device: torch.device) -> int:
+    """Room for new tensors, including allocator reuse within the process cap."""
+    free, total = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    cap = int(total * torch.cuda.get_per_process_memory_fraction(device.index))
+    return max(0, min(cap, free + torch.cuda.memory_reserved(device)) - allocated)
+
+
+def prefer_host_cache(device: torch.device, ensemble_bytes: int) -> bool:
+    """Reserve at least half the available VRAM for encoding and queries."""
+    return device.type == "cuda" and ensemble_bytes > available_cuda_bytes(device) // 2
+
+
+def use_host_storage(
+    device: torch.device, extra_bytes: int, *, cache: bool = False
+) -> bool:
+    """Keep space for the next encoder tile, projections and CUDA workspaces.
+
+    A retained cache can overlap the next member's prefill, so it has a lower
+    watermark than a temporary token table. Neither changes model precision.
+    """
+    if device.type != "cuda":
+        return False
+    chunk = chunk_memory_limit(device)
+    assert chunk is not None
+    limit = (12 if cache else 16) * chunk
+    return torch.cuda.memory_allocated(device) + extra_bytes > limit
 
 
 def split_size(count: int, item_bytes: int, budget: int) -> int:
@@ -109,7 +138,11 @@ class CacheEstimate:
 
 @dataclass(frozen=True)
 class MemoryEstimate:
-    """Device totals. A warm cache has zero prefill and grows during prediction."""
+    """Storage before CPU offload. A warm cache has zero prefill.
+
+    Peak estimates assume the full token buffer and all K/V are on-device.
+    Cache bytes count both host and device tensors after offload.
+    """
 
     model_bytes: int
     context_bytes: int

@@ -91,8 +91,18 @@ def _fit_power(x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return exponent, mu, sigma
 
 
+# Ranking uses several int64 index arrays and float64 workspaces per cell.
+# Columns are independent, but all rows of each column must be ranked together.
+_RANK_TILE_CELLS = 16 * 2**20
+
+
 def _rank_knots(x: Tensor, limit: int = 8192) -> tuple[Tensor, Tensor]:
     """Store empirical midranks. Preserve ties, endpoints and small vocabularies."""
+    if x.is_cuda and x.numel() > _RANK_TILE_CELLS and x.size(1) > 1:
+        width = max(1, _RANK_TILE_CELLS // len(x))
+        blocks = [_rank_knots(part, limit) for part in x.split(width, dim=1)]
+        knots, probs = zip(*blocks, strict=True)
+        return torch.cat(knots), torch.cat(probs)
     values = x.T.nan_to_num(nan=math.inf).sort(dim=-1).values.contiguous()
     count = values.isfinite().sum(-1, keepdim=True)
     last = count - 1
@@ -123,6 +133,13 @@ def _rank_knots(x: Tensor, limit: int = 8192) -> tuple[Tensor, Tensor]:
 
 
 def _rank_gaussian(x: Tensor, knots: Tensor, prob: Tensor) -> Tensor:
+    if x.is_cuda and x.numel() > _RANK_TILE_CELLS and x.size(1) > 1:
+        width = max(1, _RANK_TILE_CELLS // len(x))
+        output = x.new_empty(x.T.shape).T
+        for start in range(0, x.size(1), width):
+            part = slice(start, start + width)
+            output[:, part] = _rank_gaussian(x[:, part], knots[part], prob[part])
+        return output
     query = x.T.contiguous()
     right = torch.searchsorted(knots, query, right=True).clamp_(1, knots.size(1) - 1)
     left = right - 1

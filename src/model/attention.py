@@ -6,7 +6,36 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .. import memory
 from .cache import ProjectedKV
+
+
+def _inference_sdpa(q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None) -> Tensor:
+    """Bound the dense fallback without splitting a softmax across keys."""
+    if q.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        # A 100k-row FP32 context would need 149 GiB just for four score
+        # matrices. Keep fused kernels on their native full-query path.
+        batch, heads, rows, _ = q.shape
+        row_bytes = batch * heads * k.size(-2) * max(4, q.element_size())
+        if rows * row_bytes > 256 * 2**20:
+            budget = memory.chunk_memory_limit(q.device)
+            if budget is not None and 3 * rows * row_bytes > budget:
+                cuda = torch.backends.cuda
+                params = cuda.SDPAParams(q, k, v, mask, 0.0, False, False)
+                if not (
+                    cuda.can_use_efficient_attention(params)
+                    or cuda.can_use_flash_attention(params)
+                ):
+                    # The only mask we construct broadcasts over all queries.
+                    step = memory.split_size(rows, 3 * row_bytes, budget)
+                    out = torch.empty_like(q)
+                    for start in range(0, rows, step):
+                        part = slice(start, start + step)
+                        out[..., part, :] = F.scaled_dot_product_attention(
+                            q[..., part, :], k, v, attn_mask=mask
+                        )
+                    return out
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
 
 class LogScale(nn.Module):
@@ -189,6 +218,9 @@ class MultiHeadAttention(nn.Module):
             if self.rope is not None or kv_len is not None:
                 raise ValueError("Cached K/V require a complete non-rotary context")
             k, v = key_value
+            if k.device != query.device:
+                # Only the current block visit needs its offloaded K/V.
+                k, v = k.to(query.device), v.to(query.device)
             q = self.q_proj(query).unflatten(-1, (self.num_heads, self.head_dim))
             return self._attend(self.qk_norm(q), k, v, k.size(-3), None)
 
@@ -247,11 +279,11 @@ class MultiHeadAttention(nn.Module):
             q = self.query_scaling(q, kv_len)
 
         # SDPA supplies the 1 / sqrt(head_dim) factor.
-        out = F.scaled_dot_product_attention(
+        out = _inference_sdpa(
             self._to_sdpa_layout(q, batch_shape),
             self._to_sdpa_layout(k, batch_shape),
             self._to_sdpa_layout(v, batch_shape),
-            attn_mask=mask,
+            mask,
         )
         out = out.transpose(1, 2).reshape(*batch_shape, q.size(-3), self.dim)
         return self.out_proj(out)
@@ -285,8 +317,14 @@ class EvokeAttention(nn.Module):
     def weights(self, normalized_states: Tensor) -> Tensor:
         """Return FP32 attention weights over the candidate axis [..., candidates]."""
         query = self.q(normalized_states[..., -1, :]).unsqueeze(-2)
-        keys = self.k(normalized_states)
-        scores = (query.float() * keys.float()).sum(dim=-1) / math.sqrt(self.dim)
+        keys = self.k(normalized_states).float()
+        # Only the private projection is disposable. Keep the original GEMM
+        # shapes and FP32 reductions, including the order of the seven states.
+        if keys.is_cuda and not torch.is_grad_enabled():
+            products = keys.mul_(query.float())
+        else:
+            products = query.float() * keys
+        scores = products.sum(dim=-1) / math.sqrt(self.dim)
         return scores.softmax(dim=-1)
 
     def forward(self, candidate_states: tuple[Tensor, ...]) -> Tensor:
@@ -301,5 +339,10 @@ class EvokeAttention(nn.Module):
         states = self.norm(torch.stack(candidate_states, dim=-2))
         weights = self.weights(states)
         values = self.v(states)
-        feedback = (weights.unsqueeze(-1) * values.float()).sum(dim=-2)
+        del states
+        if values.is_cuda and not torch.is_grad_enabled():
+            weighted = values.float().mul_(weights.unsqueeze(-1))
+        else:
+            weighted = weights.unsqueeze(-1) * values.float()
+        feedback = weighted.sum(dim=-2)
         return feedback.to(candidate_states[-1].dtype)

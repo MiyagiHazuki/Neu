@@ -9,6 +9,7 @@ import torch
 from sklearn.base import RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
+from . import memory
 from ._base import Thinking, _RegressionEstimator
 from .config import config
 
@@ -43,6 +44,9 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
     kv_cache : bool, default=False
         Cache context projections for each view at fit time. Deeper predictions
         extend the cache. Use clear_cache() to release the extra memory.
+        Large ensembles keep projections in CPU RAM and stage one view at a
+        time. Without persistent caching, oversized CUDA contexts can still
+        reuse a single view inside a prediction call.
 
     Attributes
     ----------
@@ -110,6 +114,65 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
     def _target_view(self, rng, first):
         return 1 if first or rng.randint(2) == 0 else -1
 
+    def _stream_window(self, counts, caches):
+        """Rows of member outputs to buffer together, or zero for batch-first execution."""
+        if self._constant_target or self.device_.type != "cuda":
+            return 0
+        streaming = (
+            any(cache.on_host for cache in caches)
+            if caches is not None
+            else self._large_context(counts)
+        )
+        if not streaming:
+            return 0
+        batch = int(self.batch_size)
+        per_batch = batch * len(counts) * len(self.quantile_levels_) * 4
+        budget = memory.available_cuda_bytes(self.device_) // 8
+        return batch * max(1, budget // per_batch)
+
+    def _predict_batches(self, queries, counts, caches):
+        window = self._stream_window(counts, caches)
+        if not window:
+            yield from super()._predict_batches(queries, counts, caches)
+            return
+
+        # Keep the original batch boundaries and ensemble reduction order.
+        # Limit the output buffer independently of the number of query rows.
+        batch = int(self.batch_size)
+        width = len(self.quantile_levels_)
+        for rows in queries.split(window):
+            predictions = torch.empty(
+                (len(counts), len(rows), width),
+                device=self.device_,
+                dtype=torch.float32,
+            )
+            for i, depth in enumerate(counts):
+                order, sign = self._views[i]
+                if caches is None:
+                    cache = self.model_.build_cache(
+                        *self._view_inputs(self._context, i), num_loops=depth
+                    )
+                else:
+                    query = rows[:1].to(self.device_).unsqueeze(0)
+                    cache = caches[i].stage(self.model_, query, depth)
+                for part, dest in zip(
+                    rows.split(batch), predictions[i].split(batch), strict=True
+                ):
+                    query = part.to(self.device_).index_select(1, order).unsqueeze(0)
+                    raw = self.model_.predict_cached(query, cache, num_loops=depth)[0]
+                    dest.copy_((sign * raw).sort(dim=-1).values)
+                del cache, dest, raw, query
+            for block in predictions.split(batch, dim=1):
+                yield self._aggregate(block)
+            del predictions, block
+
+    def _large_context(self, counts):
+        """Use a stable context-only decision, independent of the query set."""
+        cfg = self.model_.config
+        projections = 2 * cfg.icl_dim * cfg.num_icl_layers * sum(counts)
+        cache_bytes = self.context_size_ * projections * 4
+        return cache_bytes > 10 * memory.chunk_memory_limit(self.device_)
+
     def _predict_batch(self, table, counts, caches):
         n_query = len(table)
         if self._constant_target:
@@ -132,9 +195,11 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
             # corrects any crossings between predicted quantiles.
             members.append((sign * raw).sort(dim=-1).values)
 
+        return self._aggregate(torch.stack(members))
+
+    def _aggregate(self, predictions):
         # Trim across members at each level, keeping the entire quantile grid.
-        predictions = torch.stack(members)
-        cut = int(0.2 * len(members))
+        cut = int(0.2 * len(predictions))
         if cut:
             predictions = predictions.sort(dim=0).values[cut:-cut]
         quantiles = predictions.mean(dim=0, dtype=torch.float64)
