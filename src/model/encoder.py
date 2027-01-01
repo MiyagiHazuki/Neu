@@ -14,6 +14,30 @@ from .embedding import CellEmbedding, LabelEmbedding
 from .pe import RotaryEmbedding
 
 
+def _token_buffer(cells, shape, budget):
+    """Return None to use full-height bands before writing any projections."""
+    size = math.prod(shape) * cells.element_size()
+    device = cells.device
+    # Avoid one giant segment that the caching allocator can later split
+    # around long-lived tensors. Ten operation budgets are half the card.
+    if cells.is_cuda and size > 10 * budget:
+        return None
+    if memory.use_host_storage(device, size):
+        return None
+    if cells.is_cuda and size > budget and size > torch.cuda.mem_get_info(device)[0]:
+        with torch.cuda.device(device):
+            torch.cuda.empty_cache()
+        # A split segment cannot be released while a slice is still live.
+        if size > torch.cuda.mem_get_info(device)[0]:
+            return None
+    try:
+        return cells.new_empty(shape)
+    except torch.cuda.OutOfMemoryError:
+        if not cells.is_cuda:
+            raise
+        return None
+
+
 class ColumnBlock(nn.Module):
     """Summarize each column's context rows and update all rows from that summary."""
 
@@ -377,20 +401,8 @@ class TableEncoder(nn.Module):
                 cells = embed(part)
                 if start == 0:
                     shape = (*x.shape[:-1], k + columns, cells.size(-1))
-                    size = math.prod(shape) * cells.element_size()
-                    if (
-                        x.is_cuda
-                        and size > budget
-                        and size > torch.cuda.mem_get_info(x.device)[0]
-                        and torch.cuda.memory_reserved(x.device)
-                        - torch.cuda.memory_allocated(x.device)
-                        > budget
-                    ):
-                        # Release idle preprocessing and previous-view blocks
-                        # before allocating bands with a different size class.
-                        with torch.cuda.device(x.device):
-                            torch.cuda.empty_cache()
-                    if memory.use_host_storage(x.device, size):
+                    tokens = _token_buffer(cells, shape, budget)
+                    if tokens is None:
                         readouts = self._staged_layers(
                             cells,
                             embed,
@@ -404,7 +416,6 @@ class TableEncoder(nn.Module):
                             budget,
                         )
                         return self.norm(readouts).flatten(-2)
-                    tokens = cells.new_empty(shape)
                     tokens[..., :k, :] = self.readout_tokens
                 tokens[..., part, k:, :] = cells
                 del cells
@@ -509,8 +520,8 @@ class TableEncoder(nn.Module):
             host = memory.use_host_storage(
                 device, rows * count * cell_bytes, cache=True
             )
-            storage = first.new_empty(
-                (*batch, rows, count, dim), device="cpu" if host else device
+            storage = memory.allocate_staging(
+                (*batch, rows, count, dim), dtype=first.dtype, device=device, host=host
             )
             bands.append((start, storage))
 

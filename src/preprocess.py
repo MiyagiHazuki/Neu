@@ -1,6 +1,6 @@
 # Transforms adapted for Neu from NVIDIA Structured Data Models 0.3.0.
 # See the License section of README.md for attribution and terms.
-"""Context-fitted classification views for Neu.
+"""Context-fitted ensemble views for Neu.
 
 Each four-member cycle uses identity, Yeo-Johnson, robust scaling with
 saturation, then Gaussian midranks. The second cycle reuses these fits with
@@ -219,19 +219,22 @@ class _Block:
     transforms: list[_Transform]
 
     @classmethod
-    def fit(cls, x: Tensor, count: int):
+    def fit(cls, x: Tensor, count: int, *, member: int | None = None):
         keep = (x != x[:1]).any(0) & ~x.isnan().all(0)
+        if len(x) == 1:
+            keep = ~x.isnan().all(0)
         x = x[:, keep].double()
         mean, variance, _ = _moments(x)
         scale = variance.sqrt() + 1e-6
         z = ((x - mean) / scale).clamp_(-100, 100)
-        transforms = (
-            [_Transform.fit(z, i) for i in range(min(4, count))] if z.size(1) else []
-        )
+        kinds = range(min(4, count)) if member is None else (member % 4,)
+        transforms = [_Transform.fit(z, i) for i in kinds] if z.size(1) else []
         return cls(keep, mean, scale, transforms)
 
-    def transform(self, x: Tensor) -> list[Tensor]:
+    def transform(self, x: Tensor, member: int | None = None) -> list[Tensor]:
         z = ((x[:, self.keep].double() - self.mean) / self.scale).clamp_(-100, 100)
+        if member is not None and self.transforms:
+            return [self.transforms[member % len(self.transforms)].transform(z)]
         return [view.transform(z) for view in self.transforms] or [z]
 
 
@@ -254,14 +257,49 @@ def _frame(X, values) -> pd.DataFrame:
     return X if isinstance(X, pd.DataFrame) else pd.DataFrame(values).infer_objects()
 
 
-class ClassificationPreprocessor:
+@dataclass
+class _TableFit:
+    """Fitted statistics and category dictionaries for one context."""
+
+    numeric: _Block
+    categorical: _Block
+    categories: dict[int, pd.Index]
+    log_counts: dict[int, Tensor]
+
+
+class FeaturePreprocessor:
     """Fit transforms, vocabularies and ensemble randomness on context rows only."""
 
     def __init__(self, device: torch.device, count: int):
         self.device = device
         self.count = count
 
-    def _encode(self, df: pd.DataFrame, *, fit: bool) -> tuple[Tensor, Tensor]:
+    def input_mask(self) -> np.ndarray:
+        """Original columns retained by at least one fit, before Latin selection."""
+        mask = torch.zeros(
+            len(self.categorical_mask), dtype=torch.bool, device=self.device
+        )
+        cat = torch.as_tensor(self.categorical_mask, device=self.device)
+        for state in getattr(self, "samples", (self,)):
+            mask[~cat] |= state.numeric.keep
+            mask[cat] |= state.categorical.keep[len(state.log_counts) :]
+        return mask.cpu().numpy()
+
+    def fitted_bytes(self) -> int:
+        """Payload of feature statistics, including empirical-rank knots."""
+        size = 0
+        for state in getattr(self, "samples", (self,)):
+            size += sum(x.nbytes for x in state.log_counts.values())
+            for block in (state.numeric, state.categorical):
+                size += block.keep.nbytes + block.mean.nbytes + block.scale.nbytes
+                for view in block.transforms:
+                    size += view.lower.nbytes + view.upper.nbytes
+                    size += sum(t.nbytes for t in view.params)
+        return size
+
+    def _encode(
+        self, df, categories, log_counts, *, fit: bool
+    ) -> tuple[Tensor, Tensor]:
         numerical = df.iloc[:, ~self.categorical_mask].copy()
         for name, column in numerical.items():
             if pd.api.types.is_datetime64_any_dtype(column.dtype):
@@ -278,10 +316,10 @@ class ClassificationPreprocessor:
         for i in np.flatnonzero(self.categorical_mask):
             series = df.iloc[:, i]
             if fit:
-                self.categories[i] = pd.Index(
+                categories[i] = pd.Index(
                     np.asarray(series.dropna().unique())
                 ).sort_values()
-            vocab = self.categories[i]
+            vocab = categories[i]
             codes = vocab.get_indexer(series)
             ids = torch.tensor(codes, dtype=torch.long, device=self.device)
             encoded.append(ids)
@@ -290,13 +328,42 @@ class ClassificationPreprocessor:
                 bucket = ids.masked_fill(ids < 0, len(vocab))
                 if fit:
                     hist = torch.bincount(bucket, minlength=len(vocab) + 1)
-                    self.log_counts[i] = hist.float().log1p()
-                counts.append(self.log_counts[i][bucket])
+                    log_counts[i] = hist.float().log1p()
+                counts.append(log_counts[i][bucket])
         cat = torch.stack(counts + encoded, dim=1).float() if encoded else x[:, :0]
         return x, cat
 
+    def _fit_table(self, df, member=None):
+        categories, log_counts = {}, {}
+        x, cat = self._encode(df, categories, log_counts, fit=True)
+        numeric = _Block.fit(x, self.count, member=member)
+        categorical = _Block.fit(cat, self.count, member=member)
+        # Count features are numerical but go through the categorical branch.
+        types = torch.arange(cat.size(1), device=self.device) >= len(log_counts)
+        types = torch.cat(
+            (
+                torch.zeros_like(numeric.mean, dtype=torch.bool),
+                types[categorical.keep],
+            )
+        )
+        if not len(types):
+            raise ValueError("X contains no informative features")
+        return _TableFit(numeric, categorical, categories, log_counts), x, cat, types
+
+    @staticmethod
+    def _draw_signs(numeric, generator):
+        negate = numeric.mean.new_empty(1, numeric.mean.numel())
+        return 1 - 2 * negate.bernoulli_(0.5, generator=generator)
+
     def fit_transform(
-        self, X, values, mask, generator, *, context_indices: Tensor | None = None
+        self,
+        X,
+        values,
+        mask,
+        generator,
+        *,
+        context_indices: Tensor | None = None,
+        fit_on_sample: bool = False,
     ) -> tuple[Tensor, ...]:
         df = _frame(X, values)
         self.categorical_mask = (
@@ -304,31 +371,50 @@ class ClassificationPreprocessor:
             if mask is None
             else mask.copy()
         )
-        self.categories = {}
-        self.log_counts = {}
-        x, cat = self._encode(df, fit=True)
-        self.numeric = _Block.fit(x, self.count)
-        self.categorical = _Block.fit(cat, self.count)
-        # Count features are numerical but go through the categorical branch.
-        types = torch.arange(cat.size(1), device=self.device) >= len(self.log_counts)
-        types = torch.cat(
-            (
-                torch.zeros_like(self.numeric.mean, dtype=torch.bool),
-                types[self.categorical.keep],
-            )
-        )
+        if fit_on_sample and context_indices is not None:
+            return self._fit_samples(df, context_indices, generator)
+        state, x, cat, types = self._fit_table(df)
+        self.numeric, self.categorical = state.numeric, state.categorical
+        self.categories, self.log_counts = state.categories, state.log_counts
         width = len(types)
-        if not width:
-            raise ValueError("X contains no informative features")
-        self.signs = []
-        for _ in range(self.count):
-            negate = self.numeric.mean.new_empty(1, self.numeric.mean.numel())
-            self.signs.append(1 - 2 * negate.bernoulli_(0.5, generator=generator))
+        self.signs = [
+            self._draw_signs(self.numeric, generator) for _ in range(self.count)
+        ]
         base = torch.randperm(width, device=self.device, generator=generator)
         rows = torch.randperm(width, device=self.device, generator=generator)[:500]
         self.orders = [base[(i - rows) % width] for i in range(self.count)]
         self.masks = [types[order] for order in self.orders]
         return self._views(x, cat, context_indices)
+
+    def _fit_samples(self, df, indices, generator):
+        # Each member has a different vocabulary, numerical fit and possibly
+        # width. Draw the shared Latin permutations after all numerical signs.
+        self.samples = []
+        self.signs = []
+        types, tables = [], []
+        for i, rows in enumerate(indices.cpu().numpy()):
+            state, x, cat, flags = self._fit_table(df.iloc[rows], member=i)
+            self.samples.append(state)
+            types.append(flags)
+            self.signs.append(self._draw_signs(state.numeric, generator))
+            tables.append(self._member_features(state, x, cat, i))
+            del x, cat
+        width = max(map(len, types))
+        base = torch.randperm(width, device=self.device, generator=generator)
+        rows = torch.randperm(width, device=self.device, generator=generator)
+        self.orders, self.masks = [], []
+        for i, flags in enumerate(types):
+            n = len(flags)
+            order = base[base < n][(i - rows[rows < n][:500]) % n]
+            self.orders.append(order)
+            self.masks.append(flags[order])
+            tables[i] = tables[i].index_select(1, order)
+        return tuple(tables)
+
+    def _member_features(self, state, x, cat, i):
+        values = state.numeric.transform(x, i)[0] * self.signs[i]
+        codes = state.categorical.transform(cat, i)[0]
+        return torch.cat((values, codes), dim=1).float()
 
     def _views(
         self, x: Tensor, cat: Tensor, context_indices: Tensor | None = None
@@ -351,5 +437,20 @@ class ClassificationPreprocessor:
             )
         return tuple(views)
 
+    def transform_member(self, df, i):
+        """Transform a query tile without materializing other members."""
+        state = self.samples[i] if hasattr(self, "samples") else self
+        x, cat = self._encode(df, state.categories, state.log_counts, fit=False)
+        return self._member_features(state, x, cat, i).index_select(1, self.orders[i])
+
     def transform(self, X, values) -> tuple[Tensor, ...]:
-        return self._views(*self._encode(_frame(X, values), fit=False))
+        df = _frame(X, values)
+        if hasattr(self, "samples"):
+            return tuple(self.transform_member(df, i) for i in range(self.count))
+        return self._views(
+            *self._encode(df, self.categories, self.log_counts, fit=False)
+        )
+
+
+# Existing fitted classifiers are pickled with this module attribute.
+ClassificationPreprocessor = FeaturePreprocessor

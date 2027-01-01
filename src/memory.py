@@ -53,6 +53,17 @@ def use_host_storage(
     return torch.cuda.memory_allocated(device) + extra_bytes > limit
 
 
+def allocate_staging(shape, *, dtype, device, host: bool) -> torch.Tensor:
+    """Allocate a transferable buffer, allowing a fragmented GPU to spill to RAM."""
+    if not host:
+        try:
+            return torch.empty(shape, dtype=dtype, device=device)
+        except torch.cuda.OutOfMemoryError:
+            if device.type != "cuda":
+                raise
+    return torch.empty(shape, dtype=dtype, device="cpu")
+
+
 def split_size(count: int, item_bytes: int, budget: int) -> int:
     """Balance chunks and process at least one item even if it exceeds the budget."""
     capacity = max(1, budget // item_bytes)

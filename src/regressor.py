@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 import torch
 from sklearn.base import RegressorMixin
-from sklearn.utils.validation import check_is_fitted
+from sklearn.utils.validation import check_is_fitted, validate_data
 
 from . import memory
-from ._base import Thinking, _RegressionEstimator
+from ._base import Thinking, _loop_counts, _RegressionEstimator, _validation_input
 from .config import config
+from .preprocess import FeaturePreprocessor, _frame
 
 
 class NeuRegressor(RegressorMixin, _RegressionEstimator):
@@ -23,9 +25,9 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         Native Neu regression state_dict. Defaults to the 500K regressor in
         ckpt/neu-regression.pt.
     n_estimators : int, default=8
-        Number of views. The first preserves column order and target sign.
-        Subsequent views permute columns and randomly flip the standardized
-        target sign. Each prediction is transformed back before aggregation.
+        Number of views. Members cycle through four feature transforms,
+        select up to 500 columns in Latin order and draw target and feature
+        signs. Each prediction is transformed back before aggregation.
     thinking : {"instant", "medium", "high", "max"}, default="max"
         Loop counts are 1, 1-4, 5-8 and 8 respectively. Each member reuses
         its log-uniform draw across batches and prediction calls.
@@ -45,8 +47,8 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         Cache context projections for each view at fit time. Deeper predictions
         extend the cache. Use clear_cache() to release the extra memory.
         Large ensembles keep projections in CPU RAM and stage one view at a
-        time. Without persistent caching, oversized CUDA contexts can still
-        reuse a single view inside a prediction call.
+        time. Without persistent caching, one temporary view is reused
+        across batches and released before the next member.
 
     Attributes
     ----------
@@ -61,7 +63,7 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
 
     Notes
     -----
-    Preprocessing uses the full training table before context sampling.
+    Each member fits preprocessing on its selected training rows.
     The fitted estimator retains the transformed training data and reuses
     the same member samples across batches and cache rebuilds.
     Serializing the estimator also serializes that data. Per quantile level,
@@ -96,7 +98,7 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         self.max_context_size = max_context_size
 
     def _encode_target(self, y, cfg: config) -> np.ndarray:
-        values = np.asarray(y, dtype=np.float64)
+        values = np.ascontiguousarray(y, dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError("Input y contains NaN or infinity")
         self.quantile_levels_ = np.arange(1, cfg.num_quantiles + 1) / (
@@ -109,100 +111,132 @@ class NeuRegressor(RegressorMixin, _RegressionEstimator):
         self._constant_target = bool(np.all(values == values[0]))
         if self._constant_target:
             self.target_mean_ = float(values[0])
-        return ((values - self.target_mean_) / self.target_scale_).astype(np.float32)
+        return values
 
-    def _target_view(self, rng, first):
-        return 1 if first or rng.randint(2) == 0 else -1
-
-    def _stream_window(self, counts, caches):
-        """Rows of member outputs to buffer together, or zero for batch-first execution."""
-        if self._constant_target or self.device_.type != "cuda":
-            return 0
-        streaming = (
-            any(cache.on_host for cache in caches)
-            if caches is not None
-            else self._large_context(counts)
+    @torch.no_grad()
+    def _fit_context(self, X, values, labels, rng, model):
+        seed = (
+            int(self.random_state)
+            if isinstance(self.random_state, Integral)
+            else int(rng.randint(2**31))
         )
-        if not streaming:
-            return 0
-        batch = int(self.batch_size)
-        per_batch = batch * len(counts) * len(self.quantile_levels_) * 4
-        budget = memory.available_cuda_bytes(self.device_) // 8
-        return batch * max(1, budget // per_batch)
+        generator = torch.Generator(self.device_).manual_seed(seed)
+        # SDM draws one target sign per member before drawing feature signs.
+        flips = torch.stack(
+            [
+                torch.empty(1, 1, device=self.device_).bernoulli_(
+                    0.5, generator=generator
+                )
+                for _ in range(self.n_estimators)
+            ]
+        )
+        self._target_signs = tuple((1 - 2 * flips.flatten()).to(torch.int8).tolist())
+        self._context_indices = self._sample_context(len(values), rng)
+        self._recipe = FeaturePreprocessor(self.device_, self.n_estimators)
+        explicit = (
+            self.categorical_mask_ if self.categorical_features is not None else None
+        )
+        with torch.autocast(self.device_.type, enabled=False):
+            self._context = self._recipe.fit_transform(
+                X,
+                values,
+                explicit,
+                generator,
+                context_indices=self._context_indices,
+                fit_on_sample=True,
+            )
+        self.categorical_mask_ = self._recipe.categorical_mask.copy()
+        self.feature_mask_ = self._recipe.input_mask()
+        self._labels = torch.as_tensor(labels, device=self.device_)
+        self._sample_stats = None
+        if self._context_indices is None:
+            self._labels = (
+                (self._labels - self.target_mean_) / self.target_scale_
+            ).float()
+        else:
+            # The old capped runner samples X and y together, then fits the
+            # target transform separately for each member.
+            target = self._labels[self._context_indices]
+            mean = target.mean(1, keepdim=True)
+            scale = target.std(1, correction=0, keepdim=True)
+            scale.masked_fill_(scale == 0, 1)
+            self._labels = ((target - mean) / scale).float()
+            self._sample_stats = (mean.unsqueeze(-1), scale.unsqueeze(-1))
 
-    def _predict_batches(self, queries, counts, caches):
-        window = self._stream_window(counts, caches)
-        if not window:
-            yield from super()._predict_batches(queries, counts, caches)
-            return
-
-        # Keep the original batch boundaries and ensemble reduction order.
-        # Limit the output buffer independently of the number of query rows.
+    @torch.inference_mode()
+    def _predict(self, X, thinking, reduce_batch=None):
+        check_is_fitted(self, "model_")
+        counts = _loop_counts(
+            self.thinking if thinking is None else thinking, self._draws
+        )
+        values = validate_data(
+            self,
+            _validation_input(X),
+            reset=False,
+            dtype=None,
+            ensure_all_finite="allow-nan",
+        )
+        frame = _frame(X, values)
+        n = len(frame)
         batch = int(self.batch_size)
         width = len(self.quantile_levels_)
-        for rows in queries.split(window):
-            predictions = torch.empty(
-                (len(counts), len(rows), width),
-                device=self.device_,
-                dtype=torch.float32,
-            )
-            for i, depth in enumerate(counts):
-                order, sign = self._views[i]
-                if caches is None:
-                    cache = self.model_.build_cache(
-                        *self._view_inputs(self._context, i), num_loops=depth
-                    )
-                else:
-                    query = rows[:1].to(self.device_).unsqueeze(0)
-                    cache = caches[i].stage(self.model_, query, depth)
-                for part, dest in zip(
-                    rows.split(batch), predictions[i].split(batch), strict=True
-                ):
-                    query = part.to(self.device_).index_select(1, order).unsqueeze(0)
-                    raw = self.model_.predict_cached(query, cache, num_loops=depth)[0]
-                    dest.copy_((sign * raw).sort(dim=-1).values)
-                del cache, dest, raw, query
-            for block in predictions.split(batch, dim=1):
-                yield self._aggregate(block)
-            del predictions, block
-
-    def _large_context(self, counts):
-        """Use a stable context-only decision, independent of the query set."""
-        cfg = self.model_.config
-        projections = 2 * cfg.icl_dim * cfg.num_icl_layers * sum(counts)
-        cache_bytes = self.context_size_ * projections * 4
-        return cache_bytes > 10 * memory.chunk_memory_limit(self.device_)
-
-    def _predict_batch(self, table, counts, caches):
-        n_query = len(table)
         if self._constant_target:
-            return torch.full(
-                (n_query, len(self.quantile_levels_)),
-                self.target_mean_,
-                dtype=torch.float64,
-            )
+            output = np.broadcast_to(np.float64(self.target_mean_), (n, width))
+            return output if reduce_batch is None else reduce_batch(output)
 
-        # Small CPU projections can use a different reduction order for 1-3 rows.
-        # Pad only independent queries, keeping the labeled context unchanged.
-        if table.device.type == "cpu" and n_query < 4:
-            table = torch.cat((table, table[-1:].expand(4 - n_query, -1)))
+        caches = self._prepare_caches(counts) if self.kv_cache else None
+        # Keep one transient context live across *all* query batches. Spill
+        # member outputs instead of rebuilding the context for each window.
+        shape = (len(counts), n, width)
+        host = self.device_.type == "cuda" and (
+            len(counts) * n * width * 4 > memory.available_cuda_bytes(self.device_) // 8
+        )
+        predictions = memory.allocate_staging(
+            shape, dtype=torch.float32, device=self.device_, host=host
+        )
+        tile = batch * max(1, (4 * 2**20) // (batch * frame.shape[1]))
+        for i, depth in enumerate(counts):
+            cache = self._build_member(i, depth) if caches is None else caches[i]
+            for start in range(0, n, tile):
+                with torch.autocast(self.device_.type, enabled=False):
+                    queries = self._recipe.transform_member(
+                        frame.iloc[start : start + tile], i
+                    )
+                if start == 0 and cache.on_host:
+                    cache = cache.stage(self.model_, queries[None, :1], depth)
+                for offset in range(0, len(queries), batch):
+                    query = queries[offset : offset + batch]
+                    size = len(query)
+                    if size < 4 and query.device.type == "cpu":
+                        query = torch.cat((query, query[-1:].expand(4 - size, -1)))
+                    raw = self.model_.predict_cached(
+                        query[None], cache, num_loops=depth
+                    )[0, :size]
+                    dest = start + offset
+                    predictions[i, dest : dest + size].copy_(
+                        (self._target_signs[i] * raw).sort(dim=-1).values
+                    )
+                    del query, raw
+                del queries
+            del cache
 
-        members = []
-        for index, depth in enumerate(counts):
-            _, sign = self._views[index]
-            raw = self._forward_view(table, index, depth, caches)[:n_query]
-            # Undo the sign first. Sorting restores the quantile order and
-            # corrects any crossings between predicted quantiles.
-            members.append((sign * raw).sort(dim=-1).values)
-
-        return self._aggregate(torch.stack(members))
+        results = []
+        for block in predictions.split(batch, dim=1):
+            output = self._aggregate(block.to(self.device_)).cpu().numpy()
+            results.append(output if reduce_batch is None else reduce_batch(output))
+        return np.concatenate(results, axis=0)
 
     def _aggregate(self, predictions):
-        # Trim across members at each level, keeping the entire quantile grid.
+        # With sampled contexts, invert each member's scale before trimming.
+        if self._sample_stats is not None:
+            mean, scale = self._sample_stats
+            predictions = mean + scale * predictions
         cut = int(0.2 * len(predictions))
         if cut:
             predictions = predictions.sort(dim=0).values[cut:-cut]
         quantiles = predictions.mean(dim=0, dtype=torch.float64)
+        if self._sample_stats is not None:
+            return quantiles
         return self.target_mean_ + self.target_scale_ * quantiles
 
     def predict(self, X, *, thinking: Thinking | None = None) -> np.ndarray:

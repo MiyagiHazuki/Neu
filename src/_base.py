@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from numbers import Integral
 from pathlib import Path
 from threading import Lock
@@ -12,7 +11,6 @@ from typing import Literal
 import numpy as np
 import torch
 from sklearn.base import BaseEstimator
-from sklearn.preprocessing import OrdinalEncoder
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted, validate_data
 
@@ -232,7 +230,7 @@ class _NeuEstimator(BaseEstimator, ABC):
     ) -> MemoryEstimate:
         """Estimate bytes before CPU offload without building or extending caches.
 
-        query_rows counts distinct queries and defaults to batch_size. Overrides
+        query_rows counts query rows and defaults to batch_size. Overrides
         are hypothetical. Disabling caching here assumes all caches are released.
         Estimates use the fitted recipe and its projection precision.
         Large CUDA requests may hold the token buffer and some cached K/V
@@ -252,6 +250,8 @@ class _NeuEstimator(BaseEstimator, ABC):
             self.thinking if thinking is None else thinking, self._draws
         )
         use_cache = self.kv_cache if kv_cache is None else kv_cache
+        if not isinstance(use_cache, bool):
+            raise TypeError("kv_cache must be a boolean")
         caches = getattr(self, "kv_caches_", ()) if use_cache else ()
         if self._task == "classification":
             return estimate_classifier_memory(
@@ -262,30 +262,43 @@ class _NeuEstimator(BaseEstimator, ABC):
             key, value = caches[0].loops[0][0]
             precision = {"key_dtype": key.dtype, "value_dtype": value.dtype}
         estimator = MemoryEstimator(self.model_, sdpa=sdpa, **precision)
-        window = self._stream_window(counts, caches or None)
-        transient = bool(window and use_cache is False)
+        transient = not use_cache and not self._constant_target
+        widths = [view.size(1) for view in self._context]
         plan = estimator.estimate(
             context_rows=self.context_size_,
             context_bytes=self._context_bytes(),
-            n_features=self._context.size(1),
+            n_features=max(widths),
             query_rows=min(query_rows, self.batch_size),
             loop_counts=(max(counts),) if transient else counts,
             kv_cache=True if transient else use_cache,
             cached_loops=tuple(cache.num_loops for cache in caches) or None,
-            n_classes=getattr(self, "n_classes_", None),
-            constant_target=getattr(self, "_constant_target", False),
+            constant_target=self._constant_target,
         )
-        if not window:
+        if self._constant_target:
             return plan
-        # A temporary view consumes memory during prefill and prediction but
-        # contributes nothing to the fitted estimator's persistent cache.
+        # Each sampled member may retain a different set of nonconstant columns.
+        retained = (
+            ()
+            if transient
+            else tuple(
+                estimator.estimate_cache(
+                    self.context_size_,
+                    width,
+                    max(depth, caches[i].num_loops) if caches else depth,
+                )
+                for i, (width, depth) in enumerate(zip(widths, counts, strict=True))
+            )
+        )
         per_row = len(counts) * self.model_.config.num_quantiles * 4
-        staging = min(query_rows, window) * per_row
-        reduction = 4 * min(query_rows, self.batch_size) * per_row
+        staging = query_rows * per_row
+        reduction = min(query_rows, self.batch_size) * per_row
+        # Sorting produces int64 indices. Sample-specific target inversion
+        # also materializes double-precision predictions before trimming.
+        reduction *= 6 if self._sample_stats is not None else 4
         return MemoryEstimate(
             plan.model_bytes,
             plan.context_bytes,
-            () if transient else plan.caches,
+            retained,
             plan.prefill_peak_bytes + (staging if transient else 0),
             staging + max(plan.predict_peak_bytes, plan.resident_bytes + reduction),
         )
@@ -387,172 +400,42 @@ class _NeuEstimator(BaseEstimator, ABC):
 
 
 class _RegressionEstimator(_NeuEstimator):
-    """Context standardization and sign views for quantile regression."""
-
-    def __setstate__(self, state):
-        state.setdefault("_context_indices", None)
-        super().__setstate__(state)
+    """Per-member regression contexts and query-independent projection caches."""
 
     @property
     def context_size_(self) -> int:
         check_is_fitted(self, "model_")
-        if self._context_indices is None:
-            return len(self._context)
-        return self._context_indices.size(1)
+        return self._context[0].size(0)
 
     def _context_bytes(self):
-        # The cache scales with one member's rows, but the table is shared.
-        total = self._context.nbytes + self._labels.nbytes + self._categorical.nbytes
-        total += sum(order.nbytes for order, _ in self._views)
+        size = self._recipe.fitted_bytes() + sum(t.nbytes for t in self._context)
+        size += self._labels.nbytes
+        if self._sample_stats is not None:
+            size += sum(t.nbytes for t in self._sample_stats)
+        for group in (self._recipe.masks, self._recipe.orders, self._recipe.signs):
+            size += sum(t.nbytes for t in group)
         if self._context_indices is not None:
-            total += self._context_indices.nbytes
-        return total
+            size += self._context_indices.nbytes
+        return size
 
-    def _encode(self, values, *, fit):
-        if self.categorical_mask_.any():
-            # Preserve missing values even if the context had no missing category.
-            import pandas as pd
-
-            values = values.astype(object, copy=True)
-            columns = values[:, self.categorical_mask_]
-            missing = pd.isna(columns)
-            columns[missing] = np.nan
-            if fit:
-                self.category_encoder_ = OrdinalEncoder(
-                    handle_unknown="use_encoded_value", unknown_value=-1
-                ).fit(columns)
-            codes = self.category_encoder_.transform(columns)
-            codes[missing] = np.nan
-            values[:, self.categorical_mask_] = codes
-        numeric = np.asarray(values, dtype=np.float64)
-        if np.isinf(numeric).any():
-            raise ValueError("X contains infinity")
-        return numeric
-
-    def _standardize(self, values):
-        scaled = (values[:, self.feature_mask_] - self.mean_) / self.scale_
-        return np.clip(scaled, -100, 100).astype(np.float32)
-
-    @abstractmethod
-    def _target_view(self, rng: np.random.RandomState, first: bool):
-        """Return the target transformation for one ensemble member."""
-
-    @abstractmethod
-    def _predict_batch(
-        self,
-        table: torch.Tensor,
-        counts: tuple[int, ...],
-        caches: tuple[KVCache, ...] | None,
-    ) -> torch.Tensor:
-        """Combine the ensemble predictions for a batch of query rows."""
-
-    def _fit_context(self, X, values, labels, rng, model: Neu) -> None:
-        values = self._encode(values, fit=True)
-        # Fit the same context-only location and scale used during pretraining.
-        keep = (values != values[0]).any(axis=0) & ~np.isnan(values).all(axis=0)
-        if not keep.any():
-            raise ValueError(
-                "X contains no informative features after removing constant columns"
-            )
-        self.feature_mask_ = keep
-        self.mean_ = np.nanmean(values[:, keep], axis=0)
-        self.scale_ = np.nanstd(values[:, keep], axis=0) + 1e-6
-
-        self._views = []
-        n_features = int(keep.sum())
-        for i in range(self.n_estimators):
-            order = np.arange(n_features) if i == 0 else rng.permutation(n_features)
-            order = torch.as_tensor(order, dtype=torch.long, device=self.device_)
-            self._views.append((order, self._target_view(rng, i == 0)))
-
-        self._context = torch.from_numpy(self._standardize(values)).to(self.device_)
-        self._labels = torch.as_tensor(labels, device=self.device_)
-        self._categorical = torch.as_tensor(
-            self.categorical_mask_[keep], device=self.device_
-        )
-        self._context_indices = self._sample_context(len(values), rng)
-
-    def _view_inputs(self, table, index):
-        order, transform = self._views[index]
-        labels = self._labels
-        if self._context_indices is not None:
-            rows = self._context_indices[index]
-            table = table.index_select(0, rows)
-            labels = labels.index_select(0, rows)
-        return (
-            table.index_select(1, order).unsqueeze(0),
-            (transform * labels).unsqueeze(0),
-            self._categorical[order].unsqueeze(0),
+    def _build_member(self, i, depth):
+        labels = self._labels if self._context_indices is None else self._labels[i]
+        return self.model_.build_cache(
+            self._context[i].unsqueeze(0),
+            (self._target_signs[i] * labels).unsqueeze(0),
+            self._recipe.masks[i].unsqueeze(0),
+            num_loops=depth,
         )
 
     @torch.inference_mode()
     def _prepare_caches(self, counts) -> tuple[KVCache, ...]:
         """Build one complete set of views, even on concurrent cold starts."""
-        if getattr(self, "_constant_target", False):
+        if self._constant_target:
             return ()
         with self._cache_lock:
             if not hasattr(self, "kv_caches_"):
                 self.kv_caches_ = self._retain_caches(
-                    (
-                        self.model_.build_cache(
-                            *self._view_inputs(self._context, i), num_loops=depth
-                        )
-                        for i, depth in enumerate(counts)
-                    ),
+                    (self._build_member(i, depth) for i, depth in enumerate(counts)),
                     len(counts),
                 )
             return self.kv_caches_
-
-    def _forward_view(self, table, index, depth, caches):
-        """Append the complete query batch only after selecting this view's context."""
-        order, _ = self._views[index]
-        queries = table.index_select(1, order).unsqueeze(0)
-        if caches is not None:
-            return self.model_.predict_cached(queries, caches[index], num_loops=depth)[
-                0
-            ]
-        context, labels, mask = self._view_inputs(self._context, index)
-        return self.model_(
-            torch.cat((context, queries), dim=1),
-            labels,
-            mask,
-            num_loops=depth,
-        )[0]
-
-    @torch.inference_mode()
-    def _predict(
-        self,
-        X,
-        thinking: Thinking | None,
-        reduce_batch: Callable[[np.ndarray], np.ndarray] | None = None,
-    ) -> np.ndarray:
-        check_is_fitted(self, "model_")
-        counts = _loop_counts(
-            self.thinking if thinking is None else thinking, self._draws
-        )
-        values = validate_data(
-            self,
-            _validation_input(X),
-            reset=False,
-            dtype=None,
-            ensure_all_finite="allow-nan",
-        )
-        # Queries are independent. Evaluate distinct rows in a canonical order
-        # so shuffling X cannot change their position in a floating-point kernel.
-        unique, inverse = np.unique(
-            self._standardize(self._encode(values, fit=False)),
-            axis=0,
-            return_inverse=True,
-        )
-        queries = torch.from_numpy(unique)
-        # Retain one snapshot across all batches, even if clear_cache() runs.
-        caches = self._prepare_caches(counts) if self.kv_cache else None
-        results = []
-        for prediction in self._predict_batches(queries, counts, caches):
-            output = prediction.cpu().numpy()
-            results.append(output if reduce_batch is None else reduce_batch(output))
-        return np.concatenate(results, axis=0)[inverse.reshape(-1)]
-
-    def _predict_batches(self, queries, counts, caches):
-        for batch in queries.split(int(self.batch_size)):
-            yield self._predict_batch(batch.to(self.device_), counts, caches)
