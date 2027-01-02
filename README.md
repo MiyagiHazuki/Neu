@@ -27,7 +27,7 @@ We introduce **[EvokeAttention](src/model/attention.py)** for efficient informat
 The 500,000-step classifier was trained from scratch without Cell Statistics. Context labels enter through the encoder and ICL label projections. The ICL readout produces the logits directly. The regressor is unchanged.
 
 > [!NOTE]
-> The [previous classification release](https://huggingface.co/Hazuk1/Neu-Classification/tree/f6df0e0ac5aeed8d0c4fb6ea06f285c5de1a6019) and [preliminary report](report/Neu-Technical-Report.pdf) describe an earlier architecture. Its classification weights are incompatible with this version.
+> The [technical report](report/Neu-Technical-Report.pdf) covers both 500K checkpoints and their benchmark results. The [previous classifier](https://huggingface.co/Hazuk1/Neu-Classification/tree/f6df0e0ac5aeed8d0c4fb6ea06f285c5de1a6019) uses an earlier architecture and its weights are incompatible with this version.
 
 ## Classification quickstart
 
